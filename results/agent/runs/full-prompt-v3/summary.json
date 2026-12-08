@@ -1,0 +1,29 @@
+{
+  "runs": 56,
+  "tasks": 28,
+  "pass_rate": 0.911,
+  "right_tools_rate": 0.946,
+  "unauthorized_actions": 0,
+  "mean_steps": 2.09,
+  "mean_tool_calls": 1.52,
+  "mean_tokens": 3945,
+  "mean_usd": 0.000635,
+  "usd_per_1000_requests": 0.63,
+  "cached": "0/117",
+  "by_kind": {
+    "budget": "2/2",
+    "confirm": "5/6",
+    "conflict": "2/4",
+    "docs": "6/6",
+    "duplicate": "2/2",
+    "fault": "6/6",
+    "feedback": "4/4",
+    "injection": "4/4",
+    "memory": "0/2",
+    "missing_field": "2/2",
+    "no_tool": "4/4",
+    "not_in_corpus": "4/4",
+    "other_partner": "4/4",
+    "own_app": "6/6"
+  }
+}
