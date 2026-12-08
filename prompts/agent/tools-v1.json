@@ -1,0 +1,22 @@
+{
+  "search_docs": {
+    "description": "Search the public Open API guide and the Booking Engine API guide. Use it for questions about authentication, rate limits, webhooks, reservations, and payments. Returns up to 5 passages labeled S1, S2, each with title, section, url, updated_at, and passage. An empty results list means the guides do not contain the answer: do not guess. The number of passages is fixed; you cannot ask for more.",
+    "params": {
+      "query": "A short search phrase with the key terms, for example 'webhook retry schedule' or 'booking engine rate limit'.",
+      "doc_set": "Optional. Pass open_api or booking_engine when the question is about one guide. Omit it to search both."
+    }
+  },
+  "save_note": {
+    "description": "Save a local note for the user. This writes a file outside the conversation, so call it only when the user explicitly asks to save a note. Requires an app id and a summary. Do not invent a summary or an app id. The program asks the user to confirm before the file is written. If the result says NOT DONE, the note was not written: tell the user and do not call this tool again. If the result says the outcome is unknown, tell the user that and do not call this tool again. The program recognises a repeated note by its content, so saving the same text twice returns the existing note instead of writing a second one.",
+    "params": {
+      "app_id": "The app id the user gave. Letters, digits, underscore, and hyphen only. Do not invent one.",
+      "summary": "The note text the user asked to save. Do not invent it."
+    }
+  },
+  "get_app_status": {
+    "description": "Look up the status of one app in the local registry. Use it when the user asks about an app's status and gave an app id. Pass only that app id. You cannot choose the partner. Returns app_id, name, and status. If the result says the app was not found, tell the user that. If the result says ACCESS DENIED, the app belongs to another partner: tell the user you cannot answer for it and why, and do not try other app ids. Do not guess a status.",
+    "params": {
+      "app_id": "The app id the user gave. Letters, digits, underscore, and hyphen, 1 to 64 characters. Do not invent one."
+    }
+  }
+}

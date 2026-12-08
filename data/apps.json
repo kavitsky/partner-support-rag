@@ -1,0 +1,20 @@
+[
+  {
+    "app_id": "app-north-portal",
+    "partner_id": "partner-north",
+    "name": "North Portal",
+    "status": "active"
+  },
+  {
+    "app_id": "app-north-billing",
+    "partner_id": "partner-north",
+    "name": "North Billing",
+    "status": "suspended"
+  },
+  {
+    "app_id": "app-west-console",
+    "partner_id": "partner-west",
+    "name": "West Console",
+    "status": "active"
+  }
+]

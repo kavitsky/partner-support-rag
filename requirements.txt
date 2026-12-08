@@ -1,6 +1,7 @@
 beautifulsoup4==4.15.0
 fastembed==0.9.1
 httpx==0.28.1
+mcp==2.3.0
 numpy==2.5.4
 openai==3.51.0
 pydantic==2.14.3

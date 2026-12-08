@@ -8,3 +8,6 @@ __pycache__/
 # Guesty documentation text is downloaded at run time and never committed.
 data/raw/
 data/processed/
+
+# Local notes the agent writes. Not part of the submission.
+output/

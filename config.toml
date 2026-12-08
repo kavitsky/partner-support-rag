@@ -55,3 +55,25 @@ faithfulness = 0.85
 [eval.retrieval_thresholds]  # production retrieval config on the answerable questions
 recall_at_k = 0.75
 mrr_at_10 = 0.65
+
+# Lesson 11 loop. The [rag] model above stays the block 2 answer model.
+# List price for openai/gpt-4o-mini: $0.15 / $0.60 per 1M tokens.
+[agent]
+model = "openai/gpt-4o-mini"
+prompt_version = "v3"    # v1 failed save_refused, v2 skipped search on 3 tasks; see prompts/CHANGELOG.md
+tools_version = "v2"
+temperature = 0.0
+price_input = 0.15
+price_output = 0.60
+max_steps = 6
+max_tokens = 20000
+max_usd = 0.01
+max_seconds = 60
+max_calls_per_step = 3   # tool calls run from one model reply; the rest are skipped, not run
+max_repeats = 2          # more than this many identical calls stops the next model call
+tool_timeout_s = 10
+# Long-term memory and feedback (agent/memory.py). The file is gitignored (output/).
+memory_path = "output/memory.json"
+fact_ttl_days = 30       # a remembered preference older than this is dropped when the file loads
+feedback_ttl_days = 7    # thumbs-down comments are short-lived: they describe one recent answer
+max_feedback = 3         # only the newest comments are kept
