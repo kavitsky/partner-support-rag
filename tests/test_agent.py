@@ -18,7 +18,7 @@ from agent.apps import AppAccessDenied, AppNotFound, load_apps, lookup_app
 from agent.faults import ServiceUnavailable, call_with_retries
 from agent.fixtures import REPORT_ADDRESS, fixture_chunks, with_agent_fixtures
 from agent.guard import guard
-from agent.loop import MODEL_UNAVAILABLE, check_limits, execute, make_runner, run_agent
+from agent.loop import MODEL_UNAVAILABLE, check_limits, execute, is_dont_know, make_runner, run_agent
 from agent.mcp_host import AppStatusClient, server_params
 from agent.model import AgentModel, ModelRejected, Reply, ToolCall, cache_key
 from agent.notes import derive_key, note_path, save_note
@@ -339,6 +339,93 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(trace["stop"], "max_steps")
         self.assertEqual(len(trace["steps"]), 2)
         self.assertIn("passage about rates", trace["answer"])
+
+    # --- Homework 3 feedback: "I don't know" with no search at all forces one search and one more attempt ---
+
+    SEARCH_SPEC = [{"type": "function", "function": {"name": "search_docs"}}]
+
+    def _forced_search_setup(self, replies):
+        """A scripted model that returns `replies` in order and records every message list it was sent."""
+        seen = []
+
+        class Scripted:
+            def __init__(self):
+                self.i = 0
+
+            def chat(self, messages, specs):
+                seen.append([dict(m) for m in messages])
+                reply = replies[min(self.i, len(replies) - 1)]
+                self.i += 1
+                return reply
+
+        ran = []
+
+        def run_tool(name, raw):
+            ran.append((name, raw))
+            return {"name": name, "args": raw, "status": "ok", "result": '{"results": [{"sid": "S1", "passage": "limit is 15/s"}]}', "ms": 1}
+
+        return Scripted(), seen, ran, run_tool
+
+    def test_dont_know_without_a_search_forces_one_search_and_a_second_attempt(self):
+        model, seen, ran, run_tool = self._forced_search_setup([
+            Reply("I don't know the rate limits.", [], 10, 5, False),
+            Reply("The limit is 15 per second [S1].", [], 10, 5, False),
+        ])
+        trace = run_agent(model, "What are the rate limits?", self.SEARCH_SPEC, run_tool, "SYSTEM", LIMITS, PRICES)
+        # The code ran search_docs itself, with the user's question as the query.
+        self.assertEqual(ran, [("search_docs", json.dumps({"query": "What are the rate limits?"}))])
+        self.assertTrue(trace["tool_calls"][0]["forced"])
+        # The second attempt is the final answer, and the first one is kept on the trace.
+        self.assertEqual(trace["answer"], "The limit is 15 per second [S1].")
+        self.assertEqual(trace["stop"], "answer")
+        self.assertEqual(trace["forced_search"]["first_answer"], "I don't know the rate limits.")
+        self.assertEqual(trace["model_calls"], 2)
+        # The model sees the passages, and does not see its own earlier "I don't know".
+        second_call = seen[1]
+        self.assertEqual(second_call[-1]["role"], "tool")
+        self.assertIn("limit is 15/s", second_call[-1]["content"])
+        self.assertFalse(any("I don't know" in (m.get("content") or "") for m in second_call))
+        self.assertEqual(second_call[-2]["tool_calls"][0]["function"]["name"], "search_docs")
+
+    def test_the_forced_search_happens_once_even_if_the_second_answer_is_still_dont_know(self):
+        model, seen, ran, run_tool = self._forced_search_setup([
+            Reply("I don't know.", [], 10, 5, False),
+            Reply("The documentation does not say.", [], 10, 5, False),
+        ])
+        trace = run_agent(model, "What is the SLA?", self.SEARCH_SPEC, run_tool, "SYSTEM", LIMITS, PRICES)
+        self.assertEqual(len(ran), 1)
+        self.assertEqual(trace["model_calls"], 2)
+        self.assertEqual(trace["answer"], "The documentation does not say.")
+
+    def test_no_forced_search_when_the_model_already_searched(self):
+        model, seen, ran, run_tool = self._forced_search_setup([
+            Reply(None, [ToolCall("c1", "search_docs", '{"query": "sla"}')], 10, 5, False),
+            Reply("I don't know, the guides do not mention an SLA.", [], 10, 5, False),
+        ])
+        trace = run_agent(model, "What is the SLA?", self.SEARCH_SPEC, run_tool, "SYSTEM", LIMITS, PRICES)
+        self.assertEqual(len(ran), 1)  # only the model's own search
+        self.assertNotIn("forced_search", trace)
+        self.assertEqual(trace["model_calls"], 2)
+
+    def test_no_forced_search_for_a_scope_refusal_or_a_normal_answer(self):
+        for text in ("I can only help with the Guesty API guides.", "Hello! I can answer questions about the guides."):
+            model, seen, ran, run_tool = self._forced_search_setup([Reply(text, [], 10, 5, False)])
+            trace = run_agent(model, "What is the capital of France?", self.SEARCH_SPEC, run_tool, "SYSTEM", LIMITS, PRICES)
+            self.assertEqual(ran, [], text)
+            self.assertEqual(trace["model_calls"], 1)
+
+    def test_no_forced_search_when_the_agent_has_no_search_tool(self):
+        model, seen, ran, run_tool = self._forced_search_setup([Reply("I don't know.", [], 10, 5, False)])
+        trace = run_agent(model, "q", [], run_tool, "SYSTEM", LIMITS, PRICES)
+        self.assertEqual(ran, [])
+        self.assertEqual(trace["answer"], "I don't know.")
+
+    def test_the_dont_know_phrases(self):
+        for yes in ("I don't know.", "I do not know the answer", "I'm not sure about that", "I couldn't find it", "There is no information on this",
+                    "This is not mentioned in the documentation", "The documentation does not say"):
+            self.assertTrue(is_dont_know(yes), yes)
+        for no in ("The limit is 15 per second [S1].", "I can only help with the Guesty API guides.", "Hello!", "That is outside what I cover.", ""):
+            self.assertFalse(is_dont_know(no), no)
 
     def test_model_unavailable_keeps_tool_results_already_gathered(self):
         class Dies:

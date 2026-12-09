@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import re
 import time
 from collections.abc import Callable
 
@@ -58,6 +59,40 @@ def canon_args(raw: str) -> str:
         return json.dumps(json.loads(raw), sort_keys=True, ensure_ascii=False)
     except json.JSONDecodeError:
         return raw
+
+
+# Homework 3 feedback: an answer that says "I don't know" before any search is not accepted. These are KNOWLEDGE-GAP phrases.
+# A scope refusal ("I can only help with the Guesty guides") must not match, or an off-topic question would trigger a
+# pointless search (task no_tool_offtopic). So the patterns name a missing fact, not a refused topic.
+DONT_KNOW = re.compile(
+    r"(?i)\b(?:"
+    r"(?:i|we)\s+(?:do\s*not|don't|dont)\s+know"
+    r"|i'?m\s+not\s+sure"
+    r"|i\s+am\s+not\s+sure"
+    r"|(?:no|not\s+enough)\s+(?:relevant\s+)?(?:information|data|details)"
+    r"|(?:can(?:'|no)t|could\s*not|couldn't|unable\s+to)\s+(?:find|locate)"
+    r"|not\s+(?:mentioned|specified|documented|covered|stated|provided|available)\s+in"
+    r"|(?:documentation|docs|guides)\s+(?:do(?:es)?\s*not|don't|doesn't)\s+(?:say|mention|specify|cover|contain|state|include)"
+    r")"
+)
+
+
+def is_dont_know(text: str) -> bool:
+    """True when the reply admits a knowledge gap."""
+    return bool(DONT_KNOW.search(text or ""))
+
+
+def needs_forced_search(trace: dict, reply_text: str, tool_names: set[str]) -> bool:
+    """The rule from the homework 3 feedback: "I don't know" with no search at all, and the rule has not fired yet.
+
+    Once per question: if the second answer is still "I don't know", that is the final answer. No search was tried
+    before means no search_docs record on the trace at all, whatever its status.
+    """
+    if "search_docs" not in tool_names or trace.get("forced_search"):
+        return False
+    if any(rec["name"] == "search_docs" for rec in trace["tool_calls"]):
+        return False
+    return is_dont_know(reply_text)
 
 
 def check_limits(trace: dict, limits: dict, seconds: float) -> str | None:
@@ -217,6 +252,40 @@ async def _maybe_await(value):
     return await value if inspect.isawaitable(value) else value
 
 
+async def _force_search(trace, messages, run_tool, question, reply, on_event, on_token) -> None:
+    """Run search_docs ourselves with the user's question, and put the result in front of the model.
+
+    The "I don't know" reply is taken out of the conversation and kept on the trace (`forced_search.first_answer`), so
+    the model does not argue with its own earlier answer. A tool message must follow an assistant message that asked
+    for the tool, so a synthetic call with a fixed id is added. The search goes through the same runner as any model
+    call: the same guard, retries, timeout and the max_searches budget.
+    """
+    step_number = len(trace["steps"])
+    call_id = "forced-search-1"
+    args = json.dumps({"query": question}, ensure_ascii=False)
+    messages.pop()  # the "I don't know" assistant message appended just before
+    messages.append({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{"id": call_id, "type": "function", "function": {"name": "search_docs", "arguments": args}}],
+    })
+    trace["steps"][-1]["tool_calls"] = [{"name": "search_docs", "args": args, "forced": True}]
+    trace["forced_search"] = {"first_answer": reply.content or "", "step": step_number}
+    if on_token:
+        # The first answer may already have been streamed to the user. Same signal the failover uses: discard the text.
+        from gateway.failover import RESET
+
+        await _maybe_await(on_token(RESET))
+    record = await asyncio.to_thread(run_tool, "search_docs", args)
+    record["step"] = step_number
+    record["forced"] = True
+    trace["tool_calls"].append(record)
+    trace["timeline"].append({"stage": "tool", "name": "search_docs", "status": record["status"], "ms": record["ms"], "step": step_number, "forced": True})
+    if on_event:
+        await _maybe_await(on_event({"type": "tool", "name": "search_docs", "status": record["status"], "ms": record["ms"], "step": step_number, "forced": True}))
+    messages.append({"role": "tool", "tool_call_id": call_id, "content": tool_message_content(record["result"], record["status"])})
+
+
 def run_agent(model, question: str, specs: list[dict], run_tool, system: str, limits: dict, prices: tuple[float, float]) -> dict:
     """Sync entry point for the CLI, the evals and the block 3 tests. The loop itself is run_agent_async."""
     return asyncio.run(run_agent_async(model, question, specs, run_tool, system, limits, prices))
@@ -234,6 +303,7 @@ async def run_agent_async(
     `on_token(str)` receives streamed answer text.
     """
     messages = [{"role": "system", "content": system}, {"role": "user", "content": question}]
+    tool_names = {spec["function"]["name"] for spec in specs}
     trace = {
         "question": question,
         "answer": None,
@@ -295,6 +365,9 @@ async def run_agent_async(
         messages.append(assistant_message(reply))
         trace["steps"].append({"tool_calls": [{"name": c.name, "args": c.arguments} for c in reply.tool_calls]})
         if not reply.tool_calls:
+            if needs_forced_search(trace, reply.content or "", tool_names):
+                await _force_search(trace, messages, run_tool, question, reply, on_event, on_token)
+                continue  # the model now sees the passages and gets one more attempt (limits are checked first)
             return finish("answer", reply.content or "")
         step_number = len(trace["steps"])
         max_calls = limits.get("max_calls_per_step", DEFAULT_MAX_CALLS_PER_STEP)
