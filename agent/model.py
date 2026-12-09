@@ -47,6 +47,10 @@ class Reply:
     tokens_in: int = 0
     tokens_out: int = 0
     cached: bool = False
+    # Block 4 (gateway): set by the async client. usd is None for the sync model, so the loop prices it from config.
+    model: str = ""
+    usd: float | None = None
+    first_token_s: float | None = None  # time to the first streamed content token, for the TTFT benchmark
 
 
 def cache_key(model: str, temperature: float, messages, prompt_version: str, tools) -> str:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -199,3 +200,26 @@ class Retriever:
         if mode == "hybrid_rerank":
             return self.rerank(query, self.hybrid(query, filters, self.candidates), k)
         raise ValueError(f"unknown mode {mode!r}")
+
+    def search_timed(
+        self, query: str, mode: str = "hybrid_rerank", k: int = 5, filters: Filters | None = None
+    ) -> tuple[list[tuple[dict, float]], dict[str, float]]:
+        """Same result as search(), plus how long each stage took, for the trace and the latency benchmark.
+
+        search_ms covers embedding the query, vector search, BM25 and the fusion. rerank_ms is the cross-encoder, which
+        dominates on a CPU (about 1 s per question, REPORT.md section 7). The two numbers are what a single
+        "retrieval took X ms" would hide.
+        """
+        filters = filters or Filters()
+        timings: dict[str, float] = {}
+        t0 = time.perf_counter()
+        if mode == "hybrid_rerank":
+            candidates = self.hybrid(query, filters, self.candidates)
+            t1 = time.perf_counter()
+            hits = self.rerank(query, candidates, k)
+            timings["rerank_ms"] = round((time.perf_counter() - t1) * 1000, 1)
+            timings["search_ms"] = round((t1 - t0) * 1000, 1)
+        else:
+            hits = self.search(query, mode, k, filters)
+            timings["search_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+        return hits, timings

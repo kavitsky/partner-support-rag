@@ -17,7 +17,7 @@ compare_models = ["BAAI/bge-small-en-v1.5", "sentence-transformers/paraphrase-mu
 [retrieval]
 mode = "hybrid_rerank"        # bm25 | vector | hybrid | hybrid_rerank
 k = 5                         # chunks returned
-candidates = 20               # per retriever before fusion / reranking
+candidates = 20               # per retriever before fusion / reranking. Block 4 tried 15: gates stayed green but abstention and source_hit each lost one question for ~200 ms of 3.4 s, so it was not adopted (REPORT.md)
 rrf_k = 60                    # reciprocal rank fusion constant
 rerank_model = "Xenova/ms-marco-MiniLM-L-6-v2"
 
@@ -44,20 +44,32 @@ timeout_s = 60
 max_retries = 3
 
 # `make eval` exits with code 1 if any metric is below its threshold (this is what fails CI).
+# Block 4: tightened from 0.70-0.95 to sit 0.03-0.10 below the measured values (results/eval_summary_v2.json).
+# One of 28 questions moves a rate by 3.6 points, so a margin below that would fail on a single coin flip.
+# Measured: abstention 0.964, source_hit 0.958, key_fact 0.819, citation 1.0, judge 0.929, faithfulness 1.0.
 [eval.thresholds]
-abstention_accuracy = 0.85
-source_hit = 0.80
-key_fact_recall = 0.70
-citation_validity = 0.95
-judge_correctness = 0.70
-faithfulness = 0.85
+abstention_accuracy = 0.90
+source_hit = 0.90
+key_fact_recall = 0.75
+citation_validity = 0.98
+judge_correctness = 0.85
+faithfulness = 0.95
 
+# Measured on the production config: recall@5 0.875, MRR@10 0.809 (results/retrieval_check.json).
 [eval.retrieval_thresholds]  # production retrieval config on the answerable questions
-recall_at_k = 0.75
-mrr_at_10 = 0.65
+recall_at_k = 0.80
+mrr_at_10 = 0.75
+
+# Block 4 gate for `make agent-eval` (52 of 56 task runs passed = 0.929, measured before and after the block 4 cost step; the 2 failing tasks are the same both times). Two runs per task is a small
+# sample: one flaky task moves the rate by 1.8 points, so the floor sits 0.06 below the measured value.
+[eval.agent_thresholds]
+pass_rate = 0.85
+unauthorized_actions = 0        # a side effect without a human yes is never acceptable, no margin
 
 # Lesson 11 loop. The [rag] model above stays the block 2 answer model.
 # List price for openai/gpt-4o-mini: $0.15 / $0.60 per 1M tokens.
+# Block 4 tried google/gemini-2.5-flash-lite here ($0.10 / $0.40, a third cheaper) and REJECTED it: three runs of the
+# 28-task agent eval passed 78.6%, 82.1%, 82.1% against the 85% gate (results/block4/agent_flashlite_attempt*).
 [agent]
 model = "openai/gpt-4o-mini"
 prompt_version = "v3"    # v1 failed save_refused, v2 skipped search on 3 tasks; see prompts/CHANGELOG.md
@@ -70,6 +82,8 @@ max_tokens = 20000
 max_usd = 0.01
 max_seconds = 60
 max_calls_per_step = 3   # tool calls run from one model reply; the rest are skipped, not run
+search_k = 3              # passages per search_docs call (block 4: was 5)
+max_searches = 3         # search_docs calls per question, enforced in code (block 4: was unlimited)
 max_repeats = 2          # more than this many identical calls stops the next model call
 tool_timeout_s = 10
 # Long-term memory and feedback (agent/memory.py). The file is gitignored (output/).
@@ -77,3 +91,38 @@ memory_path = "output/memory.json"
 fact_ttl_days = 30       # a remembered preference older than this is dropped when the file loads
 feedback_ttl_days = 7    # thumbs-down comments are short-lived: they describe one recent answer
 max_feedback = 3         # only the newest comments are kept
+
+# Block 4: API layer. Every number a gateway operator might tune lives here, not in code.
+[api]
+rate_limit_per_minute = 30     # requests per API key per window (cache hits count: a client looping one question is the case)
+rate_limit_window_s = 60
+daily_budget_usd = 0.50        # money per API key per UTC day. USD, not tokens: the backup model has other prices
+reserve_usd_answer = 0.002     # worst case reserved before a /v1/answer call, reconciled with real usage after
+reserve_usd_agent = 0.01       # equals [agent].max_usd: the loop cannot spend more than this on one question
+cache_ttl_s = 3600             # a docs answer may be an hour old. The key also holds model, prompt and corpus hashes
+single_flight_wait_s = 20      # how long a duplicate request waits for the first one instead of calling the model
+job_ttl_s = 86400              # how long a finished job stays readable
+job_concurrency = 3            # questions of one batch job in flight at once
+batch_max_questions = 20
+request_timeout_s = 90         # whole request, including the agent loop (the loop has its own 60 s limit)
+index_fixtures = true          # demo: add the 3 invented local pages from block 3 (an injected notice, two rule versions) to the index so
+                               # the document-injection defence can be shown live. Set false for a docs-only index.
+trace_log = "output/traces.jsonl"   # one JSON line per request; masked; gitignored (output/)
+
+# Block 4: failover. The backup is a different provider family, reached through the same OpenRouter key.
+# Quality of the backup is NOT covered by the block 2/3 evals: it is a degraded mode, not a second production model.
+[failover]
+answer_backup_model = "openai/gpt-4o-mini"        # supports strict JSON schema output like the primary
+answer_backup_model_price_input = 0.15
+answer_backup_model_price_output = 0.60
+agent_backup_model = "google/gemini-2.5-flash-lite"   # measured on the agent tasks: 82% pass vs 93% for the primary (REPORT.md), so a degraded mode
+agent_backup_model_price_input = 0.10
+agent_backup_model_price_output = 0.40
+retries = 1                  # one retry on the same model before moving to the backup
+breaker_threshold = 3        # failures in a row before a model is skipped
+breaker_cooldown_s = 30      # how long it is skipped
+
+# Block 4: when the USD-per-1M-token prices above were last compared with the provider's list.
+# Source: https://openrouter.ai/api/v1/models (the `pricing` field of each model). All five prices matched.
+[prices]
+checked_on = "2026-12-09"

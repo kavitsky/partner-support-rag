@@ -9,8 +9,8 @@ SEARCH_MODE = "hybrid_rerank"
 SEARCH_K = 5
 
 
-def search_docs(args: SearchArgs, retriever, remembered_doc_set: str | None = None) -> dict:
-    """Search with k fixed at 5. Fill doc_set from memory only when the model left it empty.
+def search_docs(args: SearchArgs, retriever, remembered_doc_set: str | None = None, k: int = SEARCH_K) -> dict:
+    """Search for k passages (default 5; block 4 reads `[agent] search_k` from config.toml and passes it). Fill doc_set from memory only when the model left it empty.
 
     remembered_doc_set is None until the memory step exists. The argument is here so that step can pass a value
     without changing this function. There is no memory file in this step.
@@ -21,7 +21,7 @@ def search_docs(args: SearchArgs, retriever, remembered_doc_set: str | None = No
     doc_set = args.doc_set
     if doc_set is None and remembered_doc_set in allowed:
         doc_set = remembered_doc_set
-    hits = retriever.search(args.query, SEARCH_MODE, SEARCH_K, Filters(doc_set=doc_set))
+    hits = retriever.search(args.query, SEARCH_MODE, k, Filters(doc_set=doc_set))
     results = []
     for i, (chunk, _score) in enumerate(hits, start=1):
         results.append({

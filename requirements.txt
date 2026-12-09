@@ -11,3 +11,8 @@ python-dotenv==1.2.4
 qdrant-client==1.20.0
 rank-bm25==0.2.2
 tiktoken==0.14.0
+# Block 4: API layer, cache and metrics
+fastapi==0.166.0
+uvicorn==0.56.0
+redis==8.2.0
+prometheus-client==0.26.0

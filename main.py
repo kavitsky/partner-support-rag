@@ -155,7 +155,7 @@ def cmd_agent(args, cfg):
         runner = make_runner(
             {
                 # A remembered doc_set only fills the filter when the model left it empty (agent/tools.py).
-                "search_docs": lambda parsed: search_docs(parsed, retriever, remembered_doc_set=memory.fact("doc_set")),
+                "search_docs": lambda parsed: search_docs(parsed, retriever, remembered_doc_set=memory.fact("doc_set"), k=a["search_k"]),
                 "save_note": lambda parsed: save_note(parsed, notes_dir),
                 "get_app_status": status_client.get_app_status,
             },
@@ -163,6 +163,7 @@ def cmd_agent(args, cfg):
             lambda name, tool_args: guard(name, tool_args, args.autonomy, confirm),
             time.sleep,
             a["tool_timeout_s"],
+            max_searches=a["max_searches"],
         )
         trace = run_agent(
             model,

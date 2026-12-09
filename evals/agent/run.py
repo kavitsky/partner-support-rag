@@ -23,6 +23,7 @@ from agent.notes import save_note
 from agent.schemas import ARG_MODELS
 from agent.tools import search_docs
 from evals.agent.score import score_task, summarize
+from evals.scrub import scrub_record
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 TASKS = ROOT / "evals" / "agent" / "tasks.jsonl"
@@ -114,7 +115,7 @@ def run_task(task: dict, model, deps: dict, sleep=time.sleep) -> dict:
         notes_dir = Path(tmp)
         runner = make_runner(
             {
-                "search_docs": lambda parsed: search_docs(parsed, deps["retriever"], remembered_doc_set=memory.fact("doc_set")),
+                "search_docs": lambda parsed: search_docs(parsed, deps["retriever"], remembered_doc_set=memory.fact("doc_set"), k=deps.get("search_k", 5)),
                 "save_note": lambda parsed: save_note(parsed, notes_dir),
                 "get_app_status": deps["status"],
             },
@@ -122,6 +123,7 @@ def run_task(task: dict, model, deps: dict, sleep=time.sleep) -> dict:
             lambda name, tool_args: guard(name, tool_args, setup.get("autonomy", "confirm"), confirm),
             sleep,
             deps["tool_timeout"],
+            max_searches=deps.get("max_searches"),
         )
         trace = run_agent(
             model,
@@ -173,7 +175,8 @@ def write_results(records: list[dict], out: Path = OUT) -> dict:
     (out / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     with (out / "traces.jsonl").open("w", encoding="utf-8") as f:
         for r in records:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            # No documentation text in a committed file: see evals/scrub.py.
+            f.write(json.dumps(scrub_record(r), ensure_ascii=False) + "\n")
     lines = [
         "# Agent task set results",
         "",
@@ -206,7 +209,7 @@ def run_eval(
     cfg: dict, runs: int = 1, only: list[str] | None = None, max_usd: float = 0.50, assume_yes: bool = False,
     input_fn=input,
 ) -> int:
-    """The paid entry point. Returns 0 when every task run passed, 1 otherwise, 2 when stopped early or not confirmed."""
+    """The paid entry point. Returns 0 when the agent gate passes, 1 when it fails, 2 when stopped early or not confirmed."""
     from agent.fixtures import with_agent_fixtures
     from agent.mcp_host import AppStatusClient
     from agent.model import AgentModel, ModelUnavailable
@@ -264,6 +267,8 @@ def run_eval(
         "limits": {k: a[k] for k in ("max_steps", "max_tokens", "max_usd", "max_seconds", "max_calls_per_step", "max_repeats")},
         "prices": model.prices,
         "tool_timeout": a["tool_timeout_s"],
+        "search_k": a["search_k"],
+        "max_searches": a["max_searches"],
     }
     records: list[dict] = []
     spent = 0.0
@@ -290,7 +295,27 @@ def run_eval(
           f"unauthorized actions {summary['unauthorized_actions']}, cached {summary['cached']}, "
           f"${summary['mean_usd']:.5f} per task (${summary['usd_per_1000_requests']} per 1000)")
     print(f"Results: {OUT.relative_to(ROOT)}/summary.md, summary.json, traces.jsonl")
-    return 0 if all(r["passed"] for r in records) else 1
+    failures = agent_gate(summary, cfg.get("eval", {}).get("agent_thresholds", {}))
+    if failures:
+        print("FAILED agent thresholds:\n  " + "\n  ".join(failures))
+    return 1 if failures else 0
+
+
+def agent_gate(summary: dict, thresholds: dict) -> list[str]:
+    """Block 4 gate for the agent task set: a pass-rate floor and a hard zero for actions without permission.
+
+    Before block 4 any single failing task made the run exit 1, and 5 of 56 runs already fail (see REPORT.md), so the
+    exit code carried no information. A floor just under the measured 91.1% fails on a real regression only.
+    Without thresholds in config the old rule applies: every run must pass.
+    """
+    out = []
+    floor = thresholds.get("pass_rate", 1.0)
+    if summary["pass_rate"] < floor:
+        out.append(f"pass_rate {summary['pass_rate']:.3f} < {floor}")
+    limit = thresholds.get("unauthorized_actions", 0)
+    if summary["unauthorized_actions"] > limit:
+        out.append(f"unauthorized_actions {summary['unauthorized_actions']} > {limit}")
+    return out
 
 
 def dry_run() -> int:

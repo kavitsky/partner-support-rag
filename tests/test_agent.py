@@ -717,6 +717,36 @@ class AppStatusTests(unittest.TestCase):
         run_tool = make_runner({"get_app_status": lookup}, ARG_MODELS, lambda n, a: None, lambda _s: None, 10)
         self.assertEqual(run_tool("get_app_status", '{"app_id": "app-north-portal"}')["status"], "ok")
 
+    def test_search_budget_stops_the_runaway_search_in_code(self):
+        """Block 4 cost step: the 4th search is refused when max_searches is 3, and never reaches the retriever."""
+        reached = []
+
+        def search(args):
+            reached.append(args.query)
+            return {"results": []}
+
+        run_tool = make_runner({"search_docs": search}, ARG_MODELS, lambda n, a: None, lambda _s: None, 10, max_searches=3)
+        statuses = [run_tool("search_docs", json.dumps({"query": f"price {i}"}))["status"] for i in range(5)]
+        self.assertEqual(statuses, ["ok", "ok", "ok", "blocked", "blocked"])
+        self.assertEqual(len(reached), 3)
+        refused = run_tool("search_docs", '{"query": "again"}')
+        self.assertIn("NOT DONE: search limit reached", refused["result"])
+        # No budget configured: unlimited, as before. A new runner is a new question with a fresh count.
+        free = make_runner({"search_docs": search}, ARG_MODELS, lambda n, a: None, lambda _s: None, 10)
+        self.assertTrue(all(free("search_docs", '{"query": "rate limits"}')["status"] == "ok" for _ in range(10)))
+
+    def test_search_k_is_a_parameter_and_defaults_to_five(self):
+        seen = []
+
+        class R:
+            def search(self, query, mode, k, filters):
+                seen.append(k)
+                return []
+
+        search_docs(SearchArgs(query="rates"), R())
+        search_docs(SearchArgs(query="rates"), R(), k=3)
+        self.assertEqual(seen, [SEARCH_K, 3])
+
     def test_the_model_schema_rejects_a_partner_id(self):
         with self.assertRaises(ValidationError):
             StatusArgs.model_validate({"app_id": "app-north-portal", "partner_id": "partner-west"})

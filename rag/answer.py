@@ -125,19 +125,24 @@ def render_answer(a: Answer, sources: list[dict]) -> str:
 
 
 class RAG:
-    def __init__(self, cfg: dict, retriever: Retriever, llm: LLM):
+    def __init__(self, cfg: dict, retriever: Retriever, llm: LLM | None):
+        # llm is None on the API path: the async model is passed to answer_async per call.
         self.cfg = cfg
         self.retriever = retriever
         self.llm = llm
         self.prompt = load_prompt("answer", cfg["rag"]["prompt_version"])
 
-    def answer(self, question: str, filters: Filters | None = None) -> dict:
+    def _begin(self, question: str, filters: Filters | None, hits: list[tuple[dict, float]]):
+        """Everything before the model call: the record, the "nothing relevant" gate, the packed sources, the messages.
+
+        Shared by the sync path (evals, CLI) and the async path (API), so the two cannot drift apart.
+        Returns (record, sources, messages, early). `early` is the finished result when the gate fired, else None.
+        """
         rc, rag = self.cfg["retrieval"], self.cfg["rag"]
-        hits = self.retriever.search(question, rc["mode"], rc["k"], filters)
         record = {
             "question": question,
             "filters": (filters or Filters()).__dict__,
-            "model": self.llm.model,
+            "model": self.llm.model if self.llm else rag["model"],
             "prompt_version": self.prompt.version,
             "prompt_sha": self.prompt.sha,
             "retrieved": [{"chunk_id": c["chunk_id"], "score": round(s, 3)} for c, s in hits],
@@ -154,27 +159,17 @@ class RAG:
         if rc["mode"] == "hybrid_rerank" and top < rag["min_rerank_score"]:
             record["gate"] = f"best rerank score {top:.2f} < {rag['min_rerank_score']}"
             a = Answer(status="not_in_docs", claims=[], missing="no relevant passage was retrieved")
-            return {**record, "sources": [], "context_tokens": 0, **self._finish(a, [])}
+            return record, [], [], {**record, "sources": [], "context_tokens": 0, **self._finish(a, [])}
 
         sources = pack_context(hits, rag["context_token_budget"])
         messages = [
             {"role": "system", "content": self.prompt.system},
             {"role": "user", "content": self.prompt.user.replace("{context}", render_context(sources)).replace("{question}", question)},
         ]
-        valid = {s["sid"] for s in sources}
-        completions: list[Completion] = []
-        a, error = None, None
-        try:
-            comp = self.llm.complete(messages, ANSWER_SCHEMA, "grounded_answer")
-            completions.append(comp)
-            a, error = _validate(comp.content, valid)
-            if a is None:
-                messages += [{"role": "assistant", "content": comp.content}, {"role": "user", "content": REPAIR.format(error=error)}]
-                comp = self.llm.complete(messages, ANSWER_SCHEMA, "grounded_answer")
-                completions.append(comp)
-                a, error = _validate(comp.content, valid)
-        except Exception as e:  # provider gave up after its retries
-            error = f"{type(e).__name__}: {e}"
+        return record, sources, messages, None
+
+    def _complete_record(self, record: dict, a: Answer | None, error: str | None, completions: list[Completion], sources: list[dict], cost) -> dict:
+        """Everything after the model call: usage totals, source listing, the final answer fields."""
         if a is None:
             record["error"] = error
             a = Answer(status="not_in_docs", claims=[], missing="the answer could not be generated")
@@ -183,7 +178,7 @@ class RAG:
             attempts=len(completions),
             input_tokens=sum(c.input_tokens for c in completions),
             output_tokens=sum(c.output_tokens for c in completions),
-            cost_usd=sum(self.llm.cost(c) for c in completions),
+            cost_usd=sum(cost(c) for c in completions),
             latency_s=round(sum(c.latency_s for c in completions), 3),
             cached=bool(completions) and all(c.cached for c in completions),
         )
@@ -203,6 +198,53 @@ class RAG:
         ]
         context_tokens = n_tokens(render_context(sources))
         return {**record, "sources": src_out, "context_tokens": context_tokens, **self._finish(a, src_out)}
+
+    def answer(self, question: str, filters: Filters | None = None) -> dict:
+        """Sync path used by `make eval` and the CLI. Unchanged behavior; the steps now live in _begin/_complete_record."""
+        rc = self.cfg["retrieval"]
+        hits = self.retriever.search(question, rc["mode"], rc["k"], filters)
+        record, sources, messages, early = self._begin(question, filters, hits)
+        if early is not None:
+            return early
+        valid = {s["sid"] for s in sources}
+        completions: list[Completion] = []
+        a, error = None, None
+        try:
+            comp = self.llm.complete(messages, ANSWER_SCHEMA, "grounded_answer")
+            completions.append(comp)
+            a, error = _validate(comp.content, valid)
+            if a is None:
+                messages += [{"role": "assistant", "content": comp.content}, {"role": "user", "content": REPAIR.format(error=error)}]
+                comp = self.llm.complete(messages, ANSWER_SCHEMA, "grounded_answer")
+                completions.append(comp)
+                a, error = _validate(comp.content, valid)
+        except Exception as e:  # provider gave up after its retries
+            error = f"{type(e).__name__}: {e}"
+        return self._complete_record(record, a, error, completions, sources, self.llm.cost)
+
+    async def answer_async(self, question: str, hits: list[tuple[dict, float]], model, filters: Filters | None = None) -> dict:
+        """Async path used by the API. The caller retrieves (in a thread, with timing) and passes the hits in.
+
+        `model` has `async complete_json(messages, schema, name) -> Completion`. A provider outage is NOT swallowed
+        here (the sync path turns it into "could not be generated"): the gateway decides between the backup model
+        and an honest "try later", and an outage must not be cached as an answer.
+        """
+        record, sources, messages, early = self._begin(question, filters, hits)
+        if early is not None:
+            return early
+        valid = {s["sid"] for s in sources}
+        completions: list[Completion] = []
+        comp = await model.complete_json(messages, ANSWER_SCHEMA, "grounded_answer")
+        completions.append(comp)
+        a, error = _validate(comp.content, valid)
+        if a is None:
+            messages += [{"role": "assistant", "content": comp.content}, {"role": "user", "content": REPAIR.format(error=error)}]
+            comp = await model.complete_json(messages, ANSWER_SCHEMA, "grounded_answer")
+            completions.append(comp)
+            a, error = _validate(comp.content, valid)
+        if completions:
+            record["model"] = completions[-1].model or record["model"]
+        return self._complete_record(record, a, error, completions, sources, lambda c: c.usd)
 
     @staticmethod
     def _finish(a: Answer, sources: list[dict]) -> dict:

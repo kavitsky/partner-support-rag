@@ -26,6 +26,9 @@ class Completion:
     output_tokens: int
     latency_s: float
     cached: bool = False
+    # Block 4 (gateway): which model answered and what it cost, because a fallback model has a different price.
+    model: str = ""
+    usd: float = 0.0
 
 
 class LLMError(Exception):

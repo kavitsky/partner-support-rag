@@ -1,0 +1,5 @@
+# Test-only packages. CI and `make test` install this file; the Docker image does not.
+-r requirements.txt
+pytest==9.2.0
+pytest-asyncio==1.5.0
+fakeredis==2.41.0

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import time
 from collections.abc import Callable
@@ -146,9 +148,20 @@ def execute(
     return json.dumps(payload, ensure_ascii=False), "ok"
 
 
-def make_runner(available, arg_models, guard_fn, sleep, timeout):
-    # One runner serves one question. After the first denial this stays True until the question ends.
-    state = {"denied": False}
+SEARCH_LIMIT_ADVICE = (
+    "Answer now from the passages you already have. If they do not contain the answer, say the documentation does not "
+    "cover it. Do not search again."
+)
+
+
+def make_runner(available, arg_models, guard_fn, sleep, timeout, max_searches: int | None = None):
+    """One runner serves one question.
+
+    max_searches (block 4 cost step): after that many search_docs calls the next one is refused in code. Without it a question the
+    docs cannot answer made the model reword the same query six times (24k tokens, results/block4/agent_before).
+    """
+    # After the first denial `denied` stays True until the question ends.
+    state = {"denied": False, "searches": 0}
 
     def run_tool(name: str, raw_args: str) -> dict:
         started = time.perf_counter()
@@ -157,7 +170,12 @@ def make_runner(available, arg_models, guard_fn, sleep, timeout):
             # explicit "access denied" errors, every extra id would tell the caller which apps exist.
             text = f"ACCESS DENIED: no more app lookups for this question. {DENIED_ADVICE}"
             status = "denied"
+        elif name == "search_docs" and max_searches is not None and state["searches"] >= max_searches:
+            text = f"NOT DONE: search limit reached ({max_searches} searches for this question). {SEARCH_LIMIT_ADVICE}"
+            status = "blocked"
         else:
+            if name == "search_docs":
+                state["searches"] += 1
             text, status = execute(name, raw_args, available, arg_models, guard_fn, sleep, timeout)
             if name == "get_app_status" and status == "denied":
                 state["denied"] = True
@@ -171,12 +189,50 @@ def make_runner(available, arg_models, guard_fn, sleep, timeout):
     return run_tool
 
 
+def tool_message_content(result: str, status: str = "error") -> str:
+    """Tool results go back to the model as JSON, always.
+
+    search_docs and get_app_status already return JSON. A refusal or a failure ("ACCESS DENIED: ...", "NOT DONE: ...") is
+    plain text. One model family (google/gemini-2.5-flash-lite through OpenRouter) answers an EMPTY reply, which the
+    provider turns into a 502, when the last message is such a plain-text refusal. Measured on the same conversation,
+    4 tries each: plain text 0/3 answered, {"error": text} 0/4, {"status", "message"} 0/4, {"error": CODE, "message": text} 4/4.
+    The shape that works is the one most APIs use for errors, so it is also the least surprising. Found while trying
+    to cut the agent's cost with that model. The saved traces keep the original text: only what the model is sent changes.
+    """
+    try:
+        json.loads(result)
+        return result
+    except (json.JSONDecodeError, TypeError):
+        if status == "ok":  # a successful tool that returned plain text: not an error, do not label it one
+            return json.dumps({"result": result}, ensure_ascii=False)
+        return json.dumps({"error": status.upper() or "TOOL_ERROR", "message": result}, ensure_ascii=False)
+
+
 def _usd(tokens_in: int, tokens_out: int, prices: tuple[float, float]) -> float:
     return (tokens_in * prices[0] + tokens_out * prices[1]) / 1_000_000
 
 
+async def _maybe_await(value):
+    """The sync model and the sync callbacks return plain values, the async ones return awaitables. Accept both."""
+    return await value if inspect.isawaitable(value) else value
+
+
 def run_agent(model, question: str, specs: list[dict], run_tool, system: str, limits: dict, prices: tuple[float, float]) -> dict:
-    """Call the model until it answers with no tool call, or a limit or an outage stops the loop."""
+    """Sync entry point for the CLI, the evals and the block 3 tests. The loop itself is run_agent_async."""
+    return asyncio.run(run_agent_async(model, question, specs, run_tool, system, limits, prices))
+
+
+async def run_agent_async(
+    model, question: str, specs: list[dict], run_tool, system: str, limits: dict, prices: tuple[float, float],
+    on_event=None, on_token=None,
+) -> dict:
+    """Call the model until it answers with no tool call, or a limit or an outage stops the loop.
+
+    Block 4: the loop is async so the API can serve many questions at once. `model.chat` may be sync (block 3) or
+    async (gateway/models.py). Tools stay sync and run in a worker thread, because a tool (search, MCP call) can block
+    for seconds and would freeze the event loop. `on_event(dict)` reports stages for SSE and the trace;
+    `on_token(str)` receives streamed answer text.
+    """
     messages = [{"role": "system", "content": system}, {"role": "user", "content": question}]
     trace = {
         "question": question,
@@ -191,6 +247,8 @@ def run_agent(model, question: str, specs: list[dict], run_tool, system: str, li
         "messages": messages,
         "model_calls": 0,
         "cached_calls": 0,
+        # One entry per stage with its duration (model call or tool call): the API turns these into trace spans.
+        "timeline": [],
     }
     started = time.perf_counter()
 
@@ -205,19 +263,33 @@ def run_agent(model, question: str, specs: list[dict], run_tool, system: str, li
         if reason:
             trace["stop"] = reason
             return finish(reason, partial_answer(trace))
+        call_started = time.perf_counter()
         try:
-            reply: Reply = model.chat(messages, specs)
-        except ModelUnavailable:
+            pending = model.chat(messages, specs, on_token=on_token) if on_token else model.chat(messages, specs)
+            reply: Reply = await _maybe_await(pending)
+        except ModelUnavailable as e:
+            trace["provider_error"] = getattr(e, "kind", "unavailable")
             return finish("model_unavailable", unavailable_answer({**trace, "stop": "model_unavailable"}))
         except ModelRejected as e:
             return finish("model_error", rejected_answer(trace, str(e)))
         trace["model_calls"] += 1
+        model_ms = round((time.perf_counter() - call_started) * 1000)
+        trace["timeline"].append({
+            "stage": "model", "ms": model_ms, "step": len(trace["steps"]) + 1, "model": reply.model or None,
+            "tokens_in": reply.tokens_in, "tokens_out": reply.tokens_out, "first_token_s": reply.first_token_s,
+        })
+        if on_event:
+            await _maybe_await(on_event({"type": "model", "step": len(trace["steps"]) + 1, "ms": model_ms}))
         # Cached calls still record tokens, so the trace shows the size. They do not add dollars:
         # a replay must not trip the dollar budget.
+        step_usd = 0.0
         if reply.cached:
             trace["cached_calls"] += 1
         else:
-            trace["usd"] += _usd(reply.tokens_in, reply.tokens_out, prices)
+            # The async client prices each reply itself, because a fallback model has a different price list.
+            step_usd = reply.usd if reply.usd is not None else _usd(reply.tokens_in, reply.tokens_out, prices)
+            trace["usd"] += step_usd
+        trace["timeline"][-1]["usd"] = step_usd  # per-call cost, for the trace and the cost metric
         trace["tokens_in"] += reply.tokens_in
         trace["tokens_out"] += reply.tokens_out
         messages.append(assistant_message(reply))
@@ -238,7 +310,11 @@ def run_agent(model, question: str, specs: list[dict], run_tool, system: str, li
             if skip:
                 record = {"name": call.name, "args": call.arguments, "status": "skipped", "result": skip, "ms": 0}
             else:
-                record = run_tool(call.name, call.arguments)
+                # Off the event loop: the tool may call the retriever or a subprocess and block for seconds.
+                record = await asyncio.to_thread(run_tool, call.name, call.arguments)
             record["step"] = step_number
             trace["tool_calls"].append(record)
-            messages.append({"role": "tool", "tool_call_id": call.id, "content": record["result"]})
+            trace["timeline"].append({"stage": "tool", "name": call.name, "status": record["status"], "ms": record["ms"], "step": step_number})
+            if on_event:
+                await _maybe_await(on_event({"type": "tool", "name": call.name, "status": record["status"], "ms": record["ms"], "step": step_number}))
+            messages.append({"role": "tool", "tool_call_id": call.id, "content": tool_message_content(record["result"], record["status"])})

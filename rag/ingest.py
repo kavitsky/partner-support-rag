@@ -27,7 +27,45 @@ PROCESSED = DATA / "processed"
 MANIFEST = DATA / "manifest.json"
 PIPELINE_VERSION = "ingest-1"
 
-_enc = tiktoken.get_encoding("cl100k_base")
+class _Encoding:
+    """Token counting without a download at import time, and with an offline mode for tests.
+
+    tiktoken.get_encoding fetches its vocabulary file on first use when it is not in .cache/tiktoken. Loading it at
+    import time made `import rag.answer` hit the network, so a test that never counts a token still failed on a clean
+    checkout without internet. Now the file is read on the first encode/decode call.
+
+    TOKENIZER=approx (read on every call, so a test can switch it with monkeypatch) uses one token per word or
+    whitespace run instead. It is reversible, so truncation still works. It is NOT used in production or in evals:
+    counts differ from cl100k_base. It exists so the API tests need no download and no network at all.
+    """
+
+    _real = None
+    _PIECE = re.compile(r"\s+|\S+")
+    _table: list[str] = []
+
+    def _approx(self) -> bool:
+        return os.environ.get("TOKENIZER") == "approx"
+
+    def encode(self, text: str, *args, **kwargs):
+        if self._approx():
+            out = []
+            for piece in self._PIECE.findall(text):
+                self._table.append(piece)
+                out.append(len(self._table) - 1)
+            return out
+        if self._real is None:
+            self._real = tiktoken.get_encoding("cl100k_base")
+        return self._real.encode(text, *args, **kwargs)
+
+    def decode(self, ids, *args, **kwargs):
+        if self._approx():
+            return "".join(self._table[i] for i in ids)
+        if self._real is None:
+            self._real = tiktoken.get_encoding("cl100k_base")
+        return self._real.decode(ids, *args, **kwargs)
+
+
+_enc = _Encoding()
 
 
 def n_tokens(text: str) -> int:
