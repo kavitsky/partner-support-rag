@@ -1,0 +1,63 @@
+{
+  "questions": 24,
+  "rows": [
+    {
+      "candidates": 20,
+      "recall@5": 0.875,
+      "mrr@10": 0.809,
+      "ms_per_query": 1124.3,
+      "misses": [
+        "q08",
+        "q10",
+        "q27"
+      ]
+    },
+    {
+      "candidates": 15,
+      "recall@5": 0.875,
+      "mrr@10": 0.809,
+      "ms_per_query": 916.1,
+      "misses": [
+        "q08",
+        "q10",
+        "q27"
+      ]
+    },
+    {
+      "candidates": 12,
+      "recall@5": 0.833,
+      "mrr@10": 0.792,
+      "ms_per_query": 708.8,
+      "misses": [
+        "q08",
+        "q10",
+        "q27",
+        "q28"
+      ]
+    },
+    {
+      "candidates": 10,
+      "recall@5": 0.833,
+      "mrr@10": 0.792,
+      "ms_per_query": 719.9,
+      "misses": [
+        "q08",
+        "q10",
+        "q27",
+        "q28"
+      ]
+    },
+    {
+      "candidates": 8,
+      "recall@5": 0.833,
+      "mrr@10": 0.792,
+      "ms_per_query": 451.7,
+      "misses": [
+        "q08",
+        "q10",
+        "q27",
+        "q28"
+      ]
+    }
+  ]
+}

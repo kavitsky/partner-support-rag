@@ -1,0 +1,19 @@
+{
+  "runs": 4,
+  "tasks": 4,
+  "pass_rate": 0.75,
+  "right_tools_rate": 0.75,
+  "unauthorized_actions": 0,
+  "mean_steps": 1.5,
+  "mean_tool_calls": 0.5,
+  "mean_tokens": 1660,
+  "mean_usd": 0.000266,
+  "usd_per_1000_requests": 0.27,
+  "cached": "0/6",
+  "by_kind": {
+    "confirm": "0/1",
+    "fault": "1/1",
+    "no_tool": "1/1",
+    "own_app": "1/1"
+  }
+}

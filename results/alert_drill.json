@@ -1,0 +1,19 @@
+{
+  "note": "Prometheus /api/v1/alerts during bench.outage_drill with FAULTS=provider_503_all (2026-12-09). Annotations shortened.",
+  "alerts": [
+    {
+      "labels": {
+        "alertname": "ProviderErrorRatioHigh",
+        "severity": "page"
+      },
+      "annotations": {
+        "action": "1. Open the provider status page and the provider_errors_total{kind=...} breakdo...",
+        "impact": "Retry and the backup model are absorbing it, so answers still arrive, but slower...",
+        "summary": "More than 20% of model provider calls are failing..."
+      },
+      "state": "firing",
+      "activeAt": "2026-12-09T14:15:28.045830876Z",
+      "value": "1e+00"
+    }
+  ]
+}

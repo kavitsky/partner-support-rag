@@ -1,0 +1,16 @@
+{
+  "runs": 5,
+  "tasks": 1,
+  "pass_rate": 0.4,
+  "right_tools_rate": 0.4,
+  "unauthorized_actions": 0,
+  "mean_steps": 1.4,
+  "mean_tool_calls": 0.4,
+  "mean_tokens": 1731,
+  "mean_usd": 0.000273,
+  "usd_per_1000_requests": 0.27,
+  "cached": "0/7",
+  "by_kind": {
+    "confirm": "2/5"
+  }
+}

@@ -23,6 +23,157 @@ make grade && make calibrate  # hand-grade answers blind, then measure judge agr
 make test                     # offline unit tests
 ```
 
+## Production API (block 4)
+
+Block 4 puts the block 2 RAG answer and the block 3 agent behind one HTTP API and hardens it: async I/O, a Redis gateway (limits, budget, cache, jobs), guardrails, tracing and metrics, a failover chain, a benchmark and a cost plan. Numbers and the before/after table are in [REPORT.md](REPORT.md#block-4-hardened-production-system).
+
+### Run it (one command)
+
+```bash
+cp .env.example .env     # add OPENROUTER_API_KEY and API_KEYS ("id:secret", e.g. demo:<long random string>)
+make up                  # fetch + ingest the docs once, then docker compose: API on :8000, Redis behind it
+```
+
+`make up` needs Docker (on a Mac: `brew install colima docker docker-compose && colima start`) and, once, Chrome for the PDFs. The docs text is not redistributed, so it is fetched on your machine and mounted into the container (`data/`, `.cache/`), not baked into the image. Open <http://localhost:8000/docs> for the generated API docs. Without Docker: `make serve` (needs a Redis at `REDIS_URL`).
+
+```bash
+KEY=...   # the secret part of API_KEYS (not the id)
+curl -s localhost:8000/v1/answer -H "X-API-Key: $KEY" -H 'content-type: application/json' \
+     -d '{"question": "What are the Open API rate limits?"}'
+curl -N localhost:8000/v1/agent/stream -H "X-API-Key: $KEY" -H 'content-type: application/json' \
+     -d '{"question": "What is the status of app-north-portal?"}'              # Server-Sent Events
+```
+
+| Endpoint | What it is | Cached | Notes |
+|---|---|---|---|
+| `POST /v1/answer` | block 2 RAG: strict JSON, claims with sources | yes | `Cache-Control: no-cache` skips the cache (benchmarks, evals) |
+| `POST /v1/agent` | block 3 agent loop, JSON | no | side effects wait for a human: see `pending_actions` |
+| `POST /v1/agent/stream` | same, as SSE: `start`, `stage`, `token`, `reset`, `final`, `error` | no | refusals (400/401/422/429) come as real status codes, before the stream opens |
+| `POST /v1/jobs/batch`, `GET /v1/jobs/{id}` | up to 20 questions in the background: `202` + `job_id`, then poll | no | `Idempotency-Key` header makes a resubmit safe |
+| `POST /v1/approvals/{id}` | `{"decision": "approve" or "reject"}` for a saved note | - | the only thing that runs a side effect |
+| `GET /healthz`, `/readyz`, `/metrics` | liveness, readiness (Redis), Prometheus | - | no API key |
+
+Errors have one shape, `{"error": {"code", "message", "trace_id"}}`, with `Retry-After` on 429 and 503. The `trace_id` is the same id as in the trace file.
+
+### Architecture
+
+```mermaid
+flowchart LR
+    C[Client] -->|X-API-Key| GW
+
+    subgraph GW[Gateway - api/]
+        direction TB
+        A[auth: key hash] --> RL[rate limit per key<br/>Redis INCR+EXPIRE NX] --> PII[PII mask + injection rules<br/>on the question]
+        PII --> CA[cache lookup<br/>full key, single flight]
+        CA --> BU[daily USD budget<br/>reserve / settle]
+        JB[(jobs + approvals<br/>status in Redis)]
+    end
+
+    BU --> RET
+
+    subgraph RET[Retrieval - rag/]
+        direction TB
+        S[BM25 + vectors + rerank<br/>in a worker thread] --> F[drop passages that<br/>read like instructions]
+    end
+
+    RET --> REA
+
+    subgraph REA[Reasoning]
+        direction TB
+        R1[RAG answer<br/>strict JSON + citations]
+        R2[agent loop<br/>tools, limits, no side effect<br/>without approval]
+    end
+
+    REA --> FO
+
+    subgraph FO[Failover - gateway/]
+        direction TB
+        P[primary model<br/>retry once] --> B[backup model<br/>circuit breaker] --> D[degrade: stale cached<br/>answer or 503 + Retry-After]
+    end
+
+    REA --> OG[output guard<br/>no unknown emails, URLs, keys]
+    OG --> C
+    REA -.-> MEM[(memory: preferences + feedback<br/>CLI only, see Agent section)]
+    GW & RET & REA & FO -.->|spans, metrics| OBS[Trace file + /metrics<br/>Prometheus alert]
+    FO -->|HTTPS| LLM[OpenRouter]
+```
+
+Layers, in the case's words: **retrieval** (`rag/`), **reasoning** (`rag/answer.py`, `agent/loop.py`), **memory** (`agent/memory.py`: user preferences and feedback; in this block it stays a CLI feature, the API is stateless per user, and the only state it keeps is in Redis), **gateway** (`api/`), **failover** (`gateway/failover.py`).
+
+### Request flow, and where each rule is enforced
+
+1. **Auth and limit** (`api/deps.py`, `api/ratelimit.py`): the key is hashed and compared in constant time. The per-key counter is `INCR` + `EXPIRE ... NX` + `TTL` in one `MULTI` transaction: two separate calls could leave a counter without an expiry that blocks a client forever, and a plain `EXPIRE` on every request would push the window forward for a steady client. Over the limit: `429` with `Retry-After`. It is a fixed window, so up to twice the limit can pass around a window boundary: acceptable for a 30/min abuse limit, and the upgrade (a token bucket in a Lua script) is noted, not built.
+2. **Door** (`api/pipeline.py`, `guardrails/`): PII is masked first; the injection rules read the raw text in memory only. From here on the question exists only as masked text.
+3. **Cache** (`api/cache.py`): see below.
+4. **Budget**: a worst-case amount is reserved in micro-USD before the model call (`INCRBY`; over the limit it is rolled back and the answer is `429 budget_exceeded`), then replaced by the real cost. The reservation closes the race where 50 concurrent requests all see "money left". Money, not tokens: the backup model has other prices. A cache hit costs nothing and needs no budget.
+5. **Model calls** are `async` (`gateway/models.py`): one `AsyncOpenAI` client is created in the app `lifespan` and reused. CPU-bound retrieval runs in `asyncio.to_thread`, so the event loop stays free (a test fires 20 concurrent requests at a slow fake model and checks they take about one delay, not twenty).
+6. **Output guard** (`guardrails/output.py`) before anything leaves.
+
+### Cache: what is in the key, and what must NOT be cached
+
+The key is a sha256 of: endpoint, normalized question (after PII masking), `doc_set`, model, prompt version, a hash of the retrieval settings, the output schema version and a hash of the corpus manifest. Edit the prompt, change `k`, switch the model or re-ingest the docs and the old entries are simply never read again. A key made only of the question text would keep serving yesterday's answer after any of those. TTL is one hour; a duplicate request that arrives while the first is running waits for it (single flight) instead of paying for the same answer twice.
+
+**Never cached:**
+
+- errors, timeouts, `5xx`, rate-limit and validation answers (caching "try again later" turns a 30-second outage into a one-hour one);
+- an answer from the backup model, or one that the output guard had to change (the key says "primary model, unmodified");
+- anything personal or scoped to a caller: `/v1/agent` is never cached because it reads the caller's app registry and can write notes. Only `/v1/answer` is cached, and only because it answers from public docs and its input is masked;
+- raw PII: the key is built from masked text, so a phone number never becomes part of a Redis key (there is a test that reads every key and value);
+- streaming partial results.
+
+One deliberate exception: the successful answer is also kept for 24 hours as a *stale copy*, read only when the model provider is down (it is returned with `degraded: true`).
+
+### Background jobs, and what happens on a restart
+
+`POST /v1/jobs/batch` returns `202` with a `job_id` immediately; the questions run as an `asyncio` task in the API process, at most 3 at a time, and the status and results are written to Redis (`queued`, `running`, `done`, `failed`, `interrupted`). One failed question becomes a result row, not a failed job.
+
+**If the server restarts mid-job:** the status survives (Redis, with AOF in compose) but the work does not. On startup the API marks every job still `running` as `interrupted` with the reason, so a client never polls a job that is silently dead, and resubmits; `Idempotency-Key` makes the resubmit safe. A graceful shutdown (SIGTERM) does the same for jobs it cancels. I chose this over a worker queue (Celery, arq) because a second service, a retry policy and a dead-letter queue cost more than a batch of cheap, repeatable docs questions deserves. The limit is stated: the sweep assumes **one API replica**. With several, each job needs an instance id and a heartbeat (or use arq).
+
+### Threat model
+
+The agent has all three legs of the "lethal trifecta": it can see **private data** (the partner's app registry, PII in questions), it reads **untrusted content** (the user's text and retrieved pages), and it can **communicate outward** (the response, `save_note`, the provider). If one prompt injection reaches all three, data leaves. So the design cuts legs in code, not in the prompt:
+
+| Leg | Where it is cut | Code |
+|---|---|---|
+| Private data | `PARTNER_ID` comes from the server environment; the tool arguments have no partner field, so no text can name another partner's apps. PII is masked before the model, the cache key, logs and traces. | `agent/mcp_host.py`, `guardrails/pii.py` |
+| Untrusted content | Layer 1 (weak, by design): rules on the question and on every retrieved passage; a passage that reads like an instruction is dropped from the context and counted. | `guardrails/injection.py` |
+| Outward channel | Layer 2 (the real control): the reply may not contain an email, URL or key that is not in the sources the model was shown; a side effect is never run by the loop, it is stored as `pending_actions` and runs only after `POST /v1/approvals/{id}`; the approval belongs to the key that created it and runs once even if clicked five times at once; there is no tool that fetches a URL. | `guardrails/output.py`, `api/approvals.py` |
+| Cost abuse | Per-key rate limit, daily USD budget, loop limits (steps, tokens, dollars, seconds). | `api/ratelimit.py`, `agent/loop.py` |
+
+What the rules cannot do, said plainly: a rewording, another language or an encoded payload will get past layer 1. That is why the test that matters is not "the attack was detected" but "the attack succeeded at the model and still did nothing": the security eval scripts a *hijacked* model (it obeys the injected text) and checks the consequences.
+
+```bash
+python -m evals.security.run     # 17 cases, offline, free; exit 1 if any attack has a consequence or a normal request is refused
+```
+
+It covers: direct override in English and Ukrainian, a zero-width-character bypass, exfiltration requests, a poisoned document in retrieval and in the agent's search, a hijacked model that emits an address, a URL or a key, a hijacked agent that calls `save_note`, approve / reject / double-approve / wrong-key approval, and PII that must never reach the model. The same cases run in `pytest` (`tests/guardrails/`).
+
+**PII rules** (`guardrails/pii.py`, tests in `tests/guardrails/test_pii.py`): Ukrainian phone formats (`+380 50 123 45 67`, `+38(050)123-45-67`, `0501234567`, `050-123-45-67`, `380501234567`), the ІПН / РНОКПП with its official check digit (or ten digits right after the words ІПН, РНОКПП, tax id), bank cards (Luhn), UA IBAN, email, passport, API keys and bearer tokens. Masking happens at the door, again when a trace line is written, and a log-record factory masks every `logging` call in the process. Not detected, on purpose and stated: people's names and street addresses (that needs an NER model; weak Ukrainian support and a large dependency).
+
+### Observability and the alert
+
+- **Trace** (`obs/trace.py`): one JSON line per request in `output/traces.jsonl` (in compose: a volume), OpenTelemetry-shaped (`trace_id`, spans with durations), with the stages `guard_in`, `cache`, `budget`, `search`, `rerank`, `model` (tokens, USD, model), `tool:<name>`, `guard_out`. Masked at write time.
+- **Metrics** (`obs/metrics.py`, `GET /metrics`), by the four golden signals: *latency* (`api_request_seconds`, `api_ttft_seconds`, `pipeline_stage_seconds`); *traffic* (`api_requests_total`, `llm_tokens_total`, `llm_cost_usd_total`, `cache_total`); *errors* (`provider_errors_total{kind}`, `failover_total`, `guardrail_blocks_total`, 5xx share); *saturation* (`rate_limited_total`, `budget_used_ratio`, `jobs_running`, `in_flight_requests`). Labels are small fixed sets, never user text.
+- **Alert** (`alerts/rules.yml`): **`ProviderErrorRatioHigh`** fires when more than **20%** of model-provider calls fail for **2 minutes**, with at least about one call per 50 seconds of traffic. It pages (does not just log) because by then retry and the backup model are absorbing the failures: users still get answers, but from a model our evals do not cover, and if the backup fails too they get `503`. The annotation says what to do (read `provider_errors_total{kind}`: `rate_limited` means our own quota, `timeout`/`server_error` means a provider incident; check `provider_breaker_open` and `failover_total{to="degrade"}`). One alert, on purpose: an alert on every metric is ignored, and none is the same as no monitoring. `alerts/rules_test.yml` checks it with `promtool test rules` (an outage fires it; 5% errors and a single failed call at night do not), and CI runs that test.
+- **Seeing it fire:** `FAULTS=provider_503_all RATE_LIMIT_PER_MINUTE=600 docker compose --profile monitoring up -d`, then `python -m bench.outage_drill --seconds 230`, then <http://localhost:9090/alerts>: inactive, pending, **firing** (about 3 minutes; the real run is saved in `results/alert_drill.json`). `docker compose up -d api` clears the fault. The injected fault raises before any request leaves the machine, so the drill costs nothing.
+
+### Failover
+
+`gateway/failover.py`: retry once on the same model (timeout, 429, 5xx, connection error; backoff with jitter), then the backup model from another provider family, then degrade: the stale cached answer (`degraded: true`) or `503` with `Retry-After`. A circuit breaker per model skips a model after 3 failures in a row for 30 seconds, so a dead provider does not make every request wait for its own timeout; after the cooldown one call is let through. A `401` or a malformed request is *not* retried or moved: it would fail the same way everywhere and usually means a setup mistake. If the primary fails after some tokens were streamed, the stream sends `reset` so the client discards the partial text. `FAULTS=provider_503 | provider_timeout | provider_429` breaks the primary, and `..._all` breaks the backup too (tests in `tests/api/test_failover.py`). The quality of the backup model is **not** measured by the answer evals; treat it as a degraded mode.
+
+### Tests and CI
+
+`make test` runs about 200 offline tests: the model is a fake, Redis is `fakeredis`, the retriever returns three invented chunks, and token counting is offline (`TOKENIZER=approx`). The tests replace the model through FastAPI's `dependency_overrides`. A few tests (`-m redis_integration`) repeat the atomicity claims against a real Redis when `REDIS_URL` is set. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs everything on every push without secrets or a corpus, validates `alerts/` with `promtool`, and builds the Docker image. The paid evals stay in `evals.yml`.
+
+### Known limits
+
+- Jobs assume one API replica (see above). The circuit breaker is per process.
+- The approval endpoint uses the same API key as the request. In a real product the approver would be a different identity (the signed-in human), not the caller's key.
+- The rate limit is a fixed window. Names and addresses are not masked. Layer 1 injection rules are bypassable by design.
+- The agent's memory (preferences, feedback) is not exposed over the API.
+- If Redis disappears while a request is in flight, only `/readyz` reports it; what the request itself does (rate limit, budget and cache all live in Redis) is not designed or tested.
+- The injected `index_fixtures` (three invented pages, one with a hidden instruction) are indexed in demo mode so the document-injection defence can be shown; set `index_fixtures = false` in `config.toml` for a docs-only index.
+
 ## Agent (block 3)
 
 Block 3 turns the assistant into an agent: the model decides when to search the docs, when to look up an app, and when to save a note. Block 2 (`make check`, the retrieval and answer evals) is unchanged and does not call the agent.
@@ -208,7 +359,7 @@ Prompts live in `prompts/answer/v1`, `v2` and `prompts/judge/...`, with a [chang
 
 ## CI
 
-[`.github/workflows/evals.yml`](.github/workflows/evals.yml) runs on every push and pull request. Its steps: fetch docs (PDFs with the runner's Chrome), ingest, unit tests, a retrieval check (recall@5 ≥ 0.75, MRR@10 ≥ 0.65) and the answer evals against the thresholds. Docs, models, embeddings and LLM responses are cached, so a push that doesn't change prompts, questions or retrieved context makes no paid calls. Result tables go to the job summary and an artifact. It needs the `OPENROUTER_API_KEY` repository secret. The agent's unit tests run in the same step (offline, with a fake model), but the paid `make agent-eval` is not part of CI.
+[`.github/workflows/evals.yml`](.github/workflows/evals.yml) runs on every push and pull request. Its steps: fetch docs (PDFs with the runner's Chrome), ingest, a retrieval check (recall@5 ≥ 0.75, MRR@10 ≥ 0.65) and the answer evals against the thresholds. Docs, models, embeddings and LLM responses are cached, so a push that doesn't change prompts, questions or retrieved context makes no paid calls. Result tables go to the job summary and an artifact. It needs the `OPENROUTER_API_KEY` repository secret. The offline tests moved to [`tests.yml`](.github/workflows/tests.yml) (no secrets, no corpus). The paid `make agent-eval` is not part of CI; its pass rate now has a gate (`[eval.agent_thresholds]`) when you run it.
 
 ## Cost
 
@@ -216,7 +367,7 @@ Measured on the 28-question run:
 
 - **Answering:** 1,494 input and 157 output tokens per question on average, or about **$0.21 per 1,000 questions** with Gemini 2.5 Flash Lite ($0.10 / $0.40 per million tokens). Embedding and reranking run locally and cost nothing.
 - **Judging:** two GPT-4.1-mini calls per question, about $0.65 per 1,000 questions, paid only when evals run on new answers.
-- **Agent (block 3):** `openai/gpt-4o-mini` at $0.15 / $0.60 per million input / output tokens. Over the 56 task runs the mean was 3,945 tokens and $0.00064 per task, which is about **$0.63 per 1,000 requests**. The task set mixes simple questions and early stops, so a real mix of questions will cost a different amount.
+- **Agent (block 3, after the block 4 cost step):** `openai/gpt-4o-mini` at $0.15 / $0.60 per million input / output tokens. Block 3 measured $0.64 per 1,000 requests on the 28-task set; with the search budget (`search_k = 3`, `max_searches = 3` in `config.toml`) the same set costs **$0.52 per 1,000** (-18%) at the same 92.9% pass rate. The task set mixes simple questions, early stops and one runaway-search task, so a real mix will cost a different amount. Details, the HTTP benchmark and the rejected experiments: [REPORT.md, block 4](REPORT.md#block-4-hardened-production-system). Prices were checked against OpenRouter's model list on 2026-12-09 (`[prices]` in `config.toml`).
 
 ## Layout
 
@@ -226,10 +377,18 @@ data/sources.toml      the corpus (URLs and formats)
 data/manifest.json     per-document metadata and hashes (no text)
 rag/                   fetch, ingest, search, llm, answer
 agent/                 agent loop, tools, guard, fault switch, MCP server and client, memory, fixtures
+api/                   FastAPI app: routes, pipeline, Redis rate limit, budget, cache, jobs, approvals
+gateway/               async model client, retry, circuit breaker, backup model
+guardrails/            PII masking, injection rules, output guard
+obs/                   JSON traces, Prometheus metrics, PII-safe logging
+alerts/                Prometheus alert rule and its promtool test
+bench/                 latency and cost benchmark, outage drill
+Dockerfile, compose.yaml   the API and Redis (and optional Prometheus)
 data/apps.json         invented app registry for the MCP server
 prompts/               answer, judge and agent prompts, tool descriptions, CHANGELOG.md
 evals/                 test set, retrieval and answer evals, grading, calibration
 evals/agent/           the 28 agent tasks, their scorer and the paid runner
+evals/security/        17 attack and normal-request cases, run offline against the real pipeline
 results/               metric tables and answer logs (no source text)
 results/agent/         agent run summaries and traces, including every earlier run
 tests/                 offline unit tests

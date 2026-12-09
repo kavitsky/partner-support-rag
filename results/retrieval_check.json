@@ -8,8 +8,8 @@
   },
   "recall@5": 0.875,
   "mrr@10": 0.809,
-  "doc_recall@5": 0.938,
-  "ms_per_query": 1128.3,
+  "doc_recall@5": 0.896,
+  "ms_per_query": 2191.2,
   "misses": [
     "q08",
     "q10",
@@ -40,10 +40,10 @@
       "doc_recall_at_k": 1.0,
       "top_k": [
         "oa-rate-limits#000",
-        "oa-quick-start-guide#009",
         "oa-troubleshooting-error-codes#002",
         "oa-troubleshooting-error-codes#000",
-        "oa-troubleshooting-error-codes#001"
+        "oa-troubleshooting-error-codes#001",
+        "oa-authentication#012"
       ]
     },
     {
@@ -118,7 +118,7 @@
         "oa-webhooks-reservations#000",
         "oa-webhooks-reservations#001",
         "oa-webhooks-reservations#002",
-        "oa-reservation-migration#014"
+        "oa-webhooks#002"
       ]
     },
     {
@@ -325,10 +325,10 @@
       "doc_recall_at_k": 1.0,
       "top_k": [
         "oa-reservation-migration#003",
-        "oa-search-reservations#020",
         "oa-reservation-migration#004",
-        "oa-search-reservations#010",
-        "oa-search-reservations#000"
+        "oa-search-reservations#000",
+        "oa-search-reservations#011",
+        "oa-search-reservations#021"
       ]
     },
     {
@@ -352,13 +352,13 @@
       "hit_at_k": false,
       "rr": 0.0,
       "first_relevant_rank": null,
-      "doc_recall_at_k": 1.0,
+      "doc_recall_at_k": 0.0,
       "top_k": [
         "oa-quick-start-guide#001",
         "oa-authentication#000",
         "oa-quick-start-guide#000",
-        "oa-rate-limits#000",
-        "oa-authentication#011"
+        "oa-calendar-block-types#002",
+        "oa-create-reservation#020"
       ]
     },
     {
@@ -378,8 +378,8 @@
     }
   ],
   "thresholds": {
-    "recall_at_k": 0.75,
-    "mrr_at_10": 0.65
+    "recall_at_k": 0.8,
+    "mrr_at_10": 0.75
   },
   "failures": []
 }
