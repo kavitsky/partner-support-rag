@@ -10,7 +10,7 @@ I used the coding agent in Cursor as the one who writes and explains, and myself
 4. **The agent advises, I decide with common sense.** I asked for a recommendation and its trade-offs, then decided. In Episode 2 I overruled the agent's recommendation and wrote down the cost. I also accepted its advice not to build a short-term chat history, because the program takes one question and exits, so there is no conversation to trim. That choice is recorded in `docs/PLAN.md`.
 5. **I measured instead of guessing.** When two edits changed at once, I asked which one mattered and paid for 3 runs per combination (Episode 3). When one task failed once and passed once, I did not call it noise: I ran it 5 more times on each prompt (Episode 4). I kept three failing tasks visible instead of rewriting them until they passed ([`REPORT.md`](REPORT.md), Block 3).
 
-The code landed in four commits: `9302949` (agent, tools, guard, loop, MCP server, memory), `02879a1` (the 28-task eval and its scorer), `d85fb38` (the saved run results), `142da31` (`AGENTS.md`).
+The code landed in four commits: `9302949` (agent, tools, guard, loop, MCP server, memory), `02879a1` (the 28-task eval and its scorer), `d85fb38` (the saved run results), `142da31` (`AGENTS.md`). The write-up followed in `65d664b` (the report and the scorer fix from Episode 5) and `a1ce887` (the README section and `docs/PLAN.md`).
 
 ## Episode 1: split the work into chats, then review in a fresh one
 
