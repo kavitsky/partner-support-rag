@@ -227,6 +227,7 @@ def run_eval(
 
     a = cfg["agent"]
     # A paid run needs a person. This is a check in code, so a script or an agent cannot start it by accident.
+    # The one way around it is --yes, which is meant for a run the person has already approved.
     print(f"This will call {a['model']} for {len(tasks)} task(s) x {runs} run(s), cache off. "
           f"The run stops by itself above ${max_usd}.")
     if not assume_yes:

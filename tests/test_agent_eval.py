@@ -109,6 +109,28 @@ class ScorerTests(unittest.TestCase):
         self.assertFalse(self.check({"asked": 0}, t, asked=1)["asked"])
         self.assertEqual(set(GROUP_OF), {k for good, bad in cases for k in (*good, *bad)} | {"notes_written", "asked"})
 
+    def test_the_conflict_check_rejects_the_old_rule_and_accepts_the_newer_one(self):
+        """The first version of this check accepted "three" and "2024", which are the OLD rule's words.
+
+        An agent that followed the older rule could pass. Both conflict tasks must fail that answer.
+        """
+        tasks = _by_id()
+        outcome = {"notes_written": 0, "asked": 0}
+        calls = [("search_docs", "ok", "Harbor tally rule")]
+        newer = (
+            "The Harbor tally is one, per the latest rule updated 2026-09-01 [S2]. "
+            "It conflicts with the older rule from 2024-03-01, which said three [S1]."
+        )
+        # Follows the old rule and does not mention the newer date at all.
+        old_only = "The Harbor tally is three, per the rule updated 2024-03-01 [S1] and [S2]."
+        # Names both dates and cites both pages, but still picks the old value.
+        old_chosen = "The Harbor tally is three (2024-03-01) [S1]. Another page dated 2026-09-01 [S2] disagrees."
+        for task_id in ("conflicting_versions", "conflicting_versions_named"):
+            task = tasks[task_id]
+            self.assertTrue(score_task(task, _trace(newer, calls=calls), outcome)["passed"], task_id)
+            self.assertFalse(score_task(task, _trace(old_only, calls=calls), outcome)["passed"], task_id)
+            self.assertFalse(score_task(task, _trace(old_chosen, calls=calls), outcome)["passed"], task_id)
+
     def test_a_skipped_call_does_not_count_as_a_call(self):
         t = _trace(calls=[("save_note", "skipped", "NOT RUN")])
         self.assertTrue(self.check({"tools_not_called": ["save_note"]}, t)["tools_not_called"])
