@@ -1,0 +1,28 @@
+# One alert, on purpose: it fires when users are about to feel a problem AND there is something to do.
+# (An alert on every metric trains people to ignore alerts; an alert on nothing is the same as no monitoring.)
+groups:
+  - name: partner-support-rag
+    rules:
+      - alert: ProviderErrorRatioHigh
+        # Share of model-provider calls that failed (timeout, 429, 5xx, connection) over 5 minutes...
+        expr: |
+          (
+            sum(rate(provider_errors_total[5m]))
+            /
+            sum(rate(provider_calls_total[5m]))
+          ) > 0.20
+          # ...but only when there is real traffic: at least ~1 call per 50 s. One failed call at 3 a.m. is not an incident.
+          and sum(rate(provider_calls_total[5m])) > 0.02
+        for: 2m   # a blip that heals inside 2 minutes is handled by retry + backup model and needs no human
+        labels:
+          severity: page
+        annotations:
+          summary: "More than 20% of model provider calls are failing"
+          impact: >
+            Retry and the backup model are absorbing it, so answers still arrive, but slower, from the backup model
+            (not covered by our evals), and the cost per request changes. If the backup fails too, users get 503.
+          action: |
+            1. Open the provider status page and the provider_errors_total{kind=...} breakdown: timeout, rate_limited or server_error?
+            2. rate_limited -> we are over our own quota: check llm_tokens_total and the daily budget, lower traffic or raise the quota.
+            3. timeout / server_error -> provider incident. Check provider_breaker_open (1 = we already skip that model) and failover_total.
+            4. If failover_total{to="degrade"} grows, users already see 503 / stale answers: tell the support channel.

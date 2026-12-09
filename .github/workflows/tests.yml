@@ -1,0 +1,57 @@
+name: tests
+
+# Offline tests on every push: no secrets, no corpus, no network to a model provider.
+# The model is replaced through FastAPI dependency_overrides and Redis through fakeredis, so a clean checkout passes.
+# The paid answer/retrieval evals live in evals.yml.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      # A real Redis for the few tests marked redis_integration (atomic INCR + EXPIRE, single-flight lock).
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      REDIS_URL: redis://localhost:6379/0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: python -m pip install -r requirements-dev.txt
+      # The only download in the test run is tiktoken's vocabulary file (a static public file, not a model call).
+      # It is cached, and only the few tests that count tokens need it.
+      - uses: actions/cache@v4
+        with:
+          path: .cache/tiktoken
+          key: tiktoken-cl100k
+      - name: Tests (offline)
+        run: python -m pytest -q
+      - name: Alert rules (promtool)
+        run: |
+          if [ -f alerts/rules_test.yml ]; then
+            docker run --rm -v "$PWD/alerts:/alerts" --entrypoint promtool prom/prometheus:v3.5.0 test rules /alerts/rules_test.yml
+          fi
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image and validate compose
+        run: |
+          if [ -f Dockerfile ]; then
+            cp .env.example .env
+            docker compose config -q
+            docker build -t partner-support-rag:ci .
+          fi

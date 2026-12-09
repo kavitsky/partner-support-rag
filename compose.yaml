@@ -1,0 +1,49 @@
+# One command: `make up` (or `docker compose up --build`). API on http://localhost:8000/docs, Redis behind it.
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    env_file: .env            # OPENROUTER_API_KEY, API_KEYS, PARTNER_ID. Keys live ONLY in .env (gitignored).
+    environment:
+      REDIS_URL: redis://redis:6379/0   # the service name is the hostname on the compose network
+      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-}   # empty = the value from config.toml
+      FAULTS: ${FAULTS:-}               # demo: FAULTS=provider_503_all docker compose up -d api  (see README, "Failure drill")
+    volumes:
+      - ./data:/app/data          # the corpus you fetched and ingested on the host (make fetch ingest)
+      - ./.cache:/app/.cache      # models, tiktoken vocabulary, embeddings
+      - api-output:/app/output    # traces and notes survive a container restart
+    depends_on:
+      redis:
+        condition: service_healthy   # do not start the API until Redis answers PING
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    # AOF: every write is logged, so rate-limit counters, the budget and job status survive a Redis restart.
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    # Redis is NOT published to the host: only the API container can reach it.
+
+  # Optional: Prometheus evaluating alerts/rules.yml against the API's /metrics, to SEE the alert fire.
+  #   docker compose --profile monitoring up -d      then open http://localhost:9090/alerts
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: ["monitoring"]
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./alerts/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./alerts/rules.yml:/etc/prometheus/rules.yml:ro
+    depends_on:
+      - api
+
+volumes:
+  redis-data:
+  api-output:

@@ -1,0 +1,63 @@
+# promtool test rules alerts/rules_test.yml
+# Two stories: an outage that must fire the alert, and a normal day with a few errors that must NOT.
+rule_files:
+  - rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: outage - half of the provider calls fail for 10 minutes
+    interval: 1m
+    input_series:
+      # +6 calls per minute in total (0.1 calls/s); half of them are errors
+      - series: 'provider_calls_total{model="primary",outcome="ok"}'
+        values: '0+3x20'
+      - series: 'provider_calls_total{model="primary",outcome="server_error"}'
+        values: '0+3x20'
+      - series: 'provider_errors_total{model="primary",kind="server_error"}'
+        values: '0+3x20'
+    alert_rule_test:
+      - eval_time: 2m        # over the threshold, but not for 2 minutes yet: pending, not firing
+        alertname: ProviderErrorRatioHigh
+        exp_alerts: []
+      - eval_time: 10m       # sustained: firing
+        alertname: ProviderErrorRatioHigh
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: "More than 20% of model provider calls are failing"
+              impact: >
+                Retry and the backup model are absorbing it, so answers still arrive, but slower, from the backup model
+                (not covered by our evals), and the cost per request changes. If the backup fails too, users get 503.
+              action: |
+                1. Open the provider status page and the provider_errors_total{kind=...} breakdown: timeout, rate_limited or server_error?
+                2. rate_limited -> we are over our own quota: check llm_tokens_total and the daily budget, lower traffic or raise the quota.
+                3. timeout / server_error -> provider incident. Check provider_breaker_open (1 = we already skip that model) and failover_total.
+                4. If failover_total{to="degrade"} grows, users already see 503 / stale answers: tell the support channel.
+
+  - name: normal day - 5% errors is not an incident
+    interval: 1m
+    input_series:
+      - series: 'provider_calls_total{model="primary",outcome="ok"}'
+        values: '0+19x30'
+      - series: 'provider_calls_total{model="primary",outcome="timeout"}'
+        values: '0+1x30'
+      - series: 'provider_errors_total{model="primary",kind="timeout"}'
+        values: '0+1x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ProviderErrorRatioHigh
+        exp_alerts: []
+
+  - name: night - one failed call and nothing else must not page
+    interval: 1m
+    input_series:
+      - series: 'provider_calls_total{model="primary",outcome="server_error"}'
+        values: '0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+      - series: 'provider_errors_total{model="primary",kind="server_error"}'
+        values: '0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ProviderErrorRatioHigh
+        exp_alerts: []

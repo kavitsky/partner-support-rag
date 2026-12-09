@@ -39,9 +39,6 @@ jobs:
       - name: Ingest
         run: python main.py ingest
 
-      - name: Unit tests
-        run: python -m unittest discover -s tests -t . -v
-
       - name: Retrieval eval (fails below recall/MRR thresholds)
         run: python main.py eval-retrieval --check
 
