@@ -36,6 +36,12 @@ class JobStore:
     def _key(job_id: str) -> str:
         return f"job:{job_id}"
 
+    @staticmethod
+    def _results_key(job_id: str) -> str:
+        # A Redis LIST, one item per finished question. RPUSH appends in one atomic command, so questions that finish at
+        # the same moment cannot overwrite each other (a read-modify-write of one JSON field could lose a row).
+        return f"job:{job_id}:results"
+
     async def create(self, owner: str, kind: str, total: int, idempotency_key: str | None = None) -> tuple[str, bool]:
         """Create a job. Returns (job_id, created). With the same idempotency key the existing job id comes back."""
         job_id = uuid.uuid4().hex
@@ -46,8 +52,8 @@ class JobStore:
                 return existing, False
         now = time.time()
         await self.redis.hset(self._key(job_id), mapping={
-            "owner": owner, "kind": kind, "status": "queued", "total": total, "completed": 0,
-            "results": "[]", "error": "", "created_at": now, "updated_at": now,
+            "owner": owner, "kind": kind, "status": "queued", "total": total,
+            "error": "", "created_at": now, "updated_at": now,
         })
         await self.redis.expire(self._key(job_id), self.ttl_s)
         return job_id, True
@@ -60,10 +66,11 @@ class JobStore:
         job = {k.decode(): v.decode() for k, v in raw.items()}
         if job["owner"] != owner:
             return None
+        results = [json.loads(item) for item in await self.redis.lrange(self._results_key(job_id), 0, -1)]
         return {
             "job_id": job_id, "kind": job["kind"], "status": job["status"],
-            "total": int(job["total"]), "completed": int(job["completed"]),
-            "results": json.loads(job["results"]), "error": job["error"] or None,
+            "total": int(job["total"]), "completed": len(results),  # counted from the list, so it always matches it
+            "results": results, "error": job["error"] or None,
             "created_at": float(job["created_at"]), "updated_at": float(job["updated_at"]),
         }
 
@@ -76,9 +83,11 @@ class JobStore:
             await self.redis.srem("jobs:running", job_id)
 
     async def add_result(self, job_id: str, result: dict) -> None:
-        raw = await self.redis.hget(self._key(job_id), "results")
-        results = json.loads(raw or b"[]") + [result]
-        await self.redis.hset(self._key(job_id), mapping={"results": json.dumps(results, ensure_ascii=False), "completed": len(results), "updated_at": time.time()})
+        async with self.redis.pipeline(transaction=True) as pipe:
+            pipe.rpush(self._results_key(job_id), json.dumps(result, ensure_ascii=False))
+            pipe.expire(self._results_key(job_id), self.ttl_s)  # the list expires with its job
+            pipe.hset(self._key(job_id), "updated_at", time.time())
+            await pipe.execute()
 
     async def sweep_interrupted(self, reason: str = "the server restarted while the job was running") -> int:
         """Mark every job still `running` as interrupted. Called at startup and on graceful shutdown."""

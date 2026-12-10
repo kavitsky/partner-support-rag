@@ -3,7 +3,8 @@
 LATENCY    api_request_seconds, api_ttft_seconds, pipeline_stage_seconds
 TRAFFIC    api_requests_total, answers_total, cache_total, llm_tokens_total, llm_cost_usd_total
 ERRORS     api_requests_total{status=5xx}, provider_errors_total{kind=429/5xx/timeout/connection},
-           guardrail_blocks_total, answers_total{status=not_in_docs} (the "I don't know" share)
+           dependency_errors_total{dependency=redis}, guardrail_blocks_total,
+           answers_total{status=not_in_docs} (the "I don't know" share)
 SATURATION rate_limited_total (limits hit), jobs_running (queue), budget_used_ratio, in_flight_requests
 
 Label values are small fixed sets (endpoint names, status classes, error kinds, API key ids). Never a user's text or id:
@@ -30,6 +31,8 @@ PROVIDER_CALLS = Counter("provider_calls_total", "Model provider calls", ["model
 PROVIDER_ERRORS = Counter("provider_errors_total", "Model provider errors", ["model", "kind"])
 FAILOVER = Counter("failover_total", "Calls moved to another model or degraded", ["from_model", "to", "reason"])
 BREAKER_OPEN = Gauge("provider_breaker_open", "1 while the circuit breaker for a model is open", ["model"])
+# Our own infrastructure failing (not the model provider). Rate limit, budget, cache, jobs and approvals all live in Redis.
+DEPENDENCY_ERRORS = Counter("dependency_errors_total", "Requests that failed because a dependency was down", ["dependency"])
 
 GUARD_BLOCKS = Counter("guardrail_blocks_total", "Guardrail interventions", ["guard", "reason"])
 PII_MASKED = Counter("pii_masked_total", "Values masked before the model", ["label"])

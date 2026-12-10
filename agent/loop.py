@@ -70,6 +70,8 @@ DONT_KNOW = re.compile(
     r"|i'?m\s+not\s+sure"
     r"|i\s+am\s+not\s+sure"
     r"|(?:no|not\s+enough)\s+(?:relevant\s+)?(?:information|data|details)"
+    # "I don't have information on the Harbor tally": the live answer of task conflicting_versions, which the list missed.
+    r"|(?:do\s*not|don't|dont)\s+have\s+(?:any\s+)?(?:relevant\s+)?(?:information|data|details)"
     r"|(?:can(?:'|no)t|could\s*not|couldn't|unable\s+to)\s+(?:find|locate)"
     r"|not\s+(?:mentioned|specified|documented|covered|stated|provided|available)\s+in"
     r"|(?:documentation|docs|guides)\s+(?:do(?:es)?\s*not|don't|doesn't)\s+(?:say|mention|specify|cover|contain|state|include)"
@@ -82,13 +84,16 @@ def is_dont_know(text: str) -> bool:
     return bool(DONT_KNOW.search(text or ""))
 
 
-def needs_forced_search(trace: dict, reply_text: str, tool_names: set[str]) -> bool:
+def needs_forced_search(trace: dict, reply_text: str, tool_names: set[str], max_steps: int | None = None) -> bool:
     """The rule from the homework 3 feedback: "I don't know" with no search at all, and the rule has not fired yet.
 
     Once per question: if the second answer is still "I don't know", that is the final answer. No search was tried
     before means no search_docs record on the trace at all, whatever its status.
+    Not on the last allowed step: the search would run, then max_steps would stop the loop before the model could read it.
     """
     if "search_docs" not in tool_names or trace.get("forced_search"):
+        return False
+    if max_steps is not None and len(trace["steps"]) >= max_steps:
         return False
     if any(rec["name"] == "search_docs" for rec in trace["tool_calls"]):
         return False
@@ -365,7 +370,7 @@ async def run_agent_async(
         messages.append(assistant_message(reply))
         trace["steps"].append({"tool_calls": [{"name": c.name, "args": c.arguments} for c in reply.tool_calls]})
         if not reply.tool_calls:
-            if needs_forced_search(trace, reply.content or "", tool_names):
+            if needs_forced_search(trace, reply.content or "", tool_names, limits.get("max_steps")):
                 await _force_search(trace, messages, run_tool, question, reply, on_event, on_token)
                 continue  # the model now sees the passages and gets one more attempt (limits are checked first)
             return finish("answer", reply.content or "")

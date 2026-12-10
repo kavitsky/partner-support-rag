@@ -16,16 +16,35 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from redis.exceptions import RedisError
 
 from api import demo
-from api.errors import ApiError, api_error_handler
+from api.errors import ApiError, api_error_handler, redis_unavailable
 from api.resources import Resources, build_resources
 from api.routes import agent, answer, jobs, ops
 from api.settings import Settings, load_settings
+from obs import metrics
 from obs.logsafe import install_masking
 
 ROOT = Path(__file__).resolve().parent.parent
+
+# Fixed label values for requests that fail before a route's own metrics run. A raw URL path as a label would let any
+# client create new time series (/v1/jobs/<id> is a new path per job).
+_ENDPOINT_BY_PATH = {"/v1/answer": "answer", "/v1/agent": "agent", "/v1/agent/stream": "agent.stream", "/v1/jobs/batch": "jobs"}
+
+
+async def redis_error_handler(request: Request, exc: RedisError) -> JSONResponse:
+    """Redis died BEFORE the request reached the route's metrics: in the API key + rate limit dependency (api/deps.py),
+    or in a route that has no `observe` (jobs, approvals). Without this handler the client got a plain-text 500 and no
+    metric counted the failure, so a Redis outage was invisible on /metrics."""
+    path = request.url.path
+    endpoint = _ENDPOINT_BY_PATH.get(path) or ("jobs" if path.startswith("/v1/jobs/") else "other")
+    metrics.DEPENDENCY_ERRORS.labels("redis").inc()
+    metrics.REQUESTS.labels(endpoint, "5xx").inc()
+    logging.getLogger("api").error("redis unavailable (%s) on %s", type(exc).__name__, endpoint)
+    return await api_error_handler(request, redis_unavailable())
 
 
 def load_config() -> dict:
@@ -64,6 +83,7 @@ def create_app(settings: Settings | None = None, resources: Resources | None = N
 
     app = FastAPI(title="partner-support-rag API", version="4.0", lifespan=lifespan)
     app.add_exception_handler(ApiError, api_error_handler)
+    app.add_exception_handler(RedisError, redis_error_handler)
     for module in (answer, agent, jobs, ops, demo):
         app.include_router(module.router)
     return app

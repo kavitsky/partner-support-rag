@@ -24,10 +24,11 @@ import time
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
+from redis.exceptions import RedisError
 
 from api import metrics_helpers
 from api.deps import Principal, get_agent_model, get_resources, rate_limited
-from api.errors import ApiError
+from api.errors import ApiError, redis_unavailable
 from api.pipeline import prepare_agent, run_agent_request
 from api.resources import Resources
 from api.routes.answer import ERRORS
@@ -98,6 +99,13 @@ async def agent_stream(
             status = 499  # the client went away; the budget was settled in run_agent_request
             trace.attrs["error"] = "client_disconnected"
             raise
+        except RedisError:
+            # The stream is already open (200), so the status cannot change: say it in the error event instead.
+            status = 503
+            trace.attrs["error"] = "redis_unavailable"
+            metrics.DEPENDENCY_ERRORS.labels("redis").inc()
+            e = redis_unavailable(trace.trace_id)
+            await queue.put(("error", {"code": e.code, "message": e.message, "trace_id": trace.trace_id}))
         except Exception as e:  # type name only: the message could hold user text
             status = 500
             trace.attrs["error"] = type(e).__name__

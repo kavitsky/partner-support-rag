@@ -217,6 +217,14 @@ async def test_restart_marks_running_jobs_interrupted(redis, resources):
     assert job["status"] == "interrupted" and "restart" in job["error"]
 
 
+async def test_results_that_finish_together_are_all_kept(resources):
+    """Questions of one batch run 3 at a time. Results are appended with RPUSH, so none overwrites another."""
+    job_id, _ = await resources.jobs.create("tester", "answer", total=10)
+    await asyncio.gather(*(resources.jobs.add_result(job_id, {"index": i}) for i in range(10)))
+    job = await resources.jobs.get(job_id, "tester")
+    assert job["completed"] == 10 and sorted(x["index"] for x in job["results"]) == list(range(10))
+
+
 async def test_cache_control_no_cache_skips_the_cache_both_ways(aclient, model):
     """Benchmarks and graded evals must never be served from a replay, and must not fill the cache for the next client."""
     nc = {**HEADERS, "Cache-Control": "no-cache"}

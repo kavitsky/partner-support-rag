@@ -6,6 +6,28 @@ Built for the AI Engineering course, block 2 ("RAG on your own data + Evals"). B
 
 Results, typical errors and next steps are in [REPORT.md](REPORT.md). The agent's results are in its Block 3 section at the top.
 
+## Problem and user
+
+**Who.** A partnership operations manager who handles escalations from the developers of marketplace partners: authentication, rate limits, webhooks, reservations, payments, migrations.
+
+**What hurts.** Finding the answer takes hours every day (my estimate from the role, not a measurement). The answer sits somewhere in two public API guides (50 pages, as HTML, PDF and Word), the manager does not always know which guide or page holds it, some pages are near-duplicates that contradict each other (GuestyPay token reuse in the two guides), and an escalation about an app also needs that app's status.
+
+**Why a model, and not the docs site search.** Site search returns pages, not the sentence that answers the question with its section. Partners ask in their own words: old endpoint names, Ukrainian instead of English. Two similar guides need a filter, or the answer mixes their facts. And the answer must say "not in the docs" instead of guessing, because a wrong rate limit sent to a partner is worse than no answer. The agent adds what search cannot: it looks up the partner's app status (only that partner's apps) and drafts a follow-up note that runs only after a person approves it. Where something simpler is enough, the system uses it: for exact identifiers such as `reservation.created.v2`, plain keyword search (BM25) is almost as good as the hybrid search (REPORT.md, block 2, section 2), and it is part of the hybrid.
+
+**How I know it is useful.**
+
+| What | Measured | Where |
+|---|---|---|
+| Answered correctly, with a source | judged correct 0.929, cites an expected document 0.958 (28 questions) | REPORT.md, block 2, section 3 |
+| Says "not in the docs" exactly when it should | 0.964 | same |
+| Time per answer | 2.7 s (p50), 3.6 s (p99); 2 ms when cached | REPORT.md, block 4, section 1 |
+| Cost | $0.0002 per answer, $0.0005 per agent question | REPORT.md, block 4, section 2 |
+| Agent does what it should, never acts without permission | 91.1% of 56 task runs, 0 actions without permission | REPORT.md, homework 3 section |
+
+Not measured yet: the real time saved. The next measurement would be the time from escalation to reply, before and after, on real escalations.
+
+**The human stays in the loop.** The assistant drafts and cites; the manager checks the source and replies. Nothing is sent or written without a person's yes. Today, when the docs do not cover a question, the assistant says so and stops. Pointing the question to the right person or team, and searching more sources than the public guides (one MCP server per source, a router per kind of question: docs, billing, contacts), is the scaling step and is not built here.
+
 ## Quick start
 
 ```bash
@@ -34,7 +56,7 @@ cp .env.example .env     # add OPENROUTER_API_KEY and API_KEYS ("id:secret", e.g
 make up                  # fetch + ingest the docs once, then docker compose: API on :8000, Redis behind it
 ```
 
-`make up` needs Docker (on a Mac: `brew install colima docker docker-compose && colima start`) and, once, Chrome for the PDFs. The docs text is not redistributed, so it is fetched on your machine and mounted into the container (`data/`, `.cache/`), not baked into the image. Open <http://localhost:8000/docs> for the generated API docs. Without Docker: `make serve` (needs a Redis at `REDIS_URL`).
+**Before the one command**, the machine needs: Python 3.12 (the corpus is fetched and ingested on the host), Google Chrome or Chromium (to print the 8 PDF pages), Docker (on a Mac: `brew install colima docker docker-compose && colima start`), and an OpenRouter key in `.env`. The first `make up` downloads about 50 doc pages, about 400 MB of ONNX models and the Python packages, then builds the image, so it takes minutes, not seconds, depending on the connection; later runs reuse `.cache/` and the built image. After `Application startup complete` in the log, `curl localhost:8000/healthz` answers `{"ok":true}`. The docs text is not redistributed, so it is fetched on your machine and mounted into the container (`data/`, `.cache/`), not baked into the image. Open <http://localhost:8000/docs> for the generated API docs. Without Docker: `make serve` (needs a Redis at `REDIS_URL`).
 
 ```bash
 KEY=...   # the secret part of API_KEYS (not the id)
@@ -168,7 +190,7 @@ It covers: direct override in English and Ukrainian, a zero-width-character bypa
 
 ### Tests and CI
 
-`make test` runs about 200 offline tests: the model is a fake, Redis is `fakeredis`, the retriever returns three invented chunks, and token counting is offline (`TOKENIZER=approx`). The tests replace the model through FastAPI's `dependency_overrides`. A few tests (`-m redis_integration`) repeat the atomicity claims against a real Redis when `REDIS_URL` is set. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs everything on every push without secrets or a corpus, validates `alerts/` with `promtool`, and builds the Docker image. The paid evals stay in `evals.yml`.
+`make test` runs about 230 offline tests: the model is a fake, Redis is `fakeredis`, the retriever returns three invented chunks, and token counting is offline (`TOKENIZER=approx`). The tests replace the model through FastAPI's `dependency_overrides`. A few tests (`-m redis_integration`) repeat the atomicity claims against a real Redis when `REDIS_URL` is set. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs everything on every push with **no model calls and no secrets** and without a corpus, validates `alerts/` with `promtool`, and builds the Docker image. It is not fully offline: it installs packages, pulls the Redis and Prometheus images, and downloads tiktoken's public vocabulary file. The test suite itself also passes with every outbound connection blocked. The paid evals stay in `evals.yml`.
 
 ### Known limits
 
@@ -176,7 +198,7 @@ It covers: direct override in English and Ukrainian, a zero-width-character bypa
 - The approval endpoint uses the same API key as the request. In a real product the approver would be a different identity (the signed-in human), not the caller's key.
 - The rate limit is a fixed window. Names and addresses are not masked. Layer 1 injection rules are bypassable by design.
 - The agent's memory (preferences, feedback) is not exposed over the API.
-- If Redis disappears while a request is in flight, only `/readyz` reports it; what the request itself does (rate limit, budget and cache all live in Redis) is not designed or tested.
+- If Redis disappears, every request that needs it (all `/v1/*`: the rate limit runs first) is refused with `503 redis_unavailable` and `Retry-After`, in the normal error shape, and counted in `dependency_errors_total{dependency="redis"}` and the 5xx share (`tests/api/test_redis_down.py`). It is an outage, not a graceful degradation, on purpose: serving without Redis would mean no rate limit and no budget. Not covered: a request that already paid for a model answer and then loses Redis while storing it gets the 503 too, so that answer is lost, and the day's budget keeps the worst-case reservation instead of the real cost (it errs on the expensive side).
 - The injected `index_fixtures` (three invented pages, one with a hidden instruction) are indexed in demo mode so the document-injection defence can be shown; set `index_fixtures = false` in `config.toml` for a docs-only index.
 
 ## Agent (block 3)
@@ -230,7 +252,7 @@ These are checks in code, not lines in a prompt:
 - **Fault switch** ([`agent/faults.py`](agent/faults.py)): `FAULTS=timeout`, `FAULTS=503` or `FAULTS=schema` makes a tool fail on purpose, so the failure tasks can be repeated.
 - **Side effects** ([`agent/guard.py`](agent/guard.py)): `save_note` runs only when the guard allows it. Modes: `read_only` (never), `confirm` (the default, a human types yes), `auto`. A missing app id or summary is a validation error, so the agent asks and does not guess.
 - **No duplicate notes** ([`agent/notes.py`](agent/notes.py)): the idempotency key is derived from the note's content in code. The model has no key argument, so a retry with a "new" key cannot write a second note.
-- **No "I don't know" without a search** ([`agent/loop.py`](agent/loop.py), `needs_forced_search`; feedback on homework 3): if the model answers with a knowledge-gap phrase ("I don't know", "no information", "not mentioned in the documentation") and has not called `search_docs` at all, the loop runs `search_docs` itself with the user's question, drops that reply from the conversation (it stays on the trace as `forced_search.first_answer`) and gives the model one more attempt. Once per question: a second "I don't know" is final. A scope refusal ("I can only help with the Guesty guides") does not match, so off-topic questions still cost no search. The search goes through the normal runner, so retries, timeout and the `max_searches` budget apply. Over the API's SSE stream a `reset` event tells the client to discard text it already received.
+- **No "I don't know" without a search** ([`agent/loop.py`](agent/loop.py), `needs_forced_search`; feedback on homework 3): if the model answers with a knowledge-gap phrase ("I don't know", "I don't have information", "no information", "not mentioned in the documentation") and has not called `search_docs` at all, the loop runs `search_docs` itself with the user's question, drops that reply from the conversation (it stays on the trace as `forced_search.first_answer`) and gives the model one more attempt. Once per question: a second "I don't know" is final. A scope refusal ("I can only help with the Guesty guides") does not match, so off-topic questions still cost no search. The search goes through the normal runner, so retries, timeout and the `max_searches` budget apply. Over the API's SSE stream a `reset` event tells the client to discard text it already received.
 - **Injection:** tool text is passed to the model as a tool result, never as a system message, and the prompt says passages are data. There is no tool that sends mail, and `save_note` still needs the guard.
 - **Model outage:** after the retries the stop reason is `model_unavailable`, and the reply keeps the tool results already gathered. It does not switch to another model.
 
@@ -373,7 +395,7 @@ Measured on the 28-question run:
 
 - **Answering:** 1,494 input and 157 output tokens per question on average, or about **$0.21 per 1,000 questions** with Gemini 2.5 Flash Lite ($0.10 / $0.40 per million tokens). Embedding and reranking run locally and cost nothing.
 - **Judging:** two GPT-4.1-mini calls per question, about $0.65 per 1,000 questions, paid only when evals run on new answers.
-- **Agent (block 3, after the block 4 cost step):** `openai/gpt-4o-mini` at $0.15 / $0.60 per million input / output tokens. Block 3 measured $0.64 per 1,000 requests on the 28-task set; with the search budget (`search_k = 3`, `max_searches = 3` in `config.toml`) the same set costs **$0.52 per 1,000** (-18%) at the same 92.9% pass rate. The task set mixes simple questions, early stops and one runaway-search task, so a real mix will cost a different amount. Details, the HTTP benchmark and the rejected experiments: [REPORT.md, block 4](REPORT.md#block-4-hardened-production-system). Prices were checked against OpenRouter's model list on 2026-12-09 (`[prices]` in `config.toml`).
+- **Agent (block 3, after the block 4 cost step):** `openai/gpt-4o-mini` at $0.15 / $0.60 per million input / output tokens. Block 3 measured $0.64 per 1,000 requests on the 28-task set; with the search budget (`search_k = 3`, `max_searches = 3` in `config.toml`) the same set costs **$0.52 per 1,000** (-18%) at the same 92.9% pass rate. The latest live run, on the code with the homework 3 forced-search rule, passed **91.1% (51 of 56)**: that is the number for the final code. It was made before the review fix to the rule's phrase list, which is proven offline only (REPORT.md, homework 3 section). The task set mixes simple questions, early stops and one runaway-search task, so a real mix will cost a different amount. Details, the HTTP benchmark and the rejected experiments: [REPORT.md, block 4](REPORT.md#block-4-hardened-production-system). Prices were checked against OpenRouter's model list on 2026-12-09 (`[prices]` in `config.toml`).
 
 ## Layout
 

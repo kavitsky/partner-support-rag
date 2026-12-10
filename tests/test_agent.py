@@ -420,9 +420,31 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(ran, [])
         self.assertEqual(trace["answer"], "I don't know.")
 
+    def test_no_forced_search_on_the_last_allowed_step(self):
+        # With one step left there is no turn to read the passages: the search would only cost time and a search slot.
+        model, seen, ran, run_tool = self._forced_search_setup([Reply("I don't know.", [], 10, 5, False)])
+        trace = run_agent(model, "q", self.SEARCH_SPEC, run_tool, "SYSTEM", {**LIMITS, "max_steps": 1}, PRICES)
+        self.assertEqual(ran, [])
+        self.assertEqual(trace["stop"], "answer")
+        self.assertEqual(trace["answer"], "I don't know.")
+
+    def test_the_live_harbor_tally_answer_forces_a_search(self):
+        # The exact reply of task conflicting_versions in results/block4/agent_forced_search: the first phrase list missed it.
+        live = ("I'm sorry, but I don't have information on the \"Harbor tally.\" It may not be related to the public API "
+                "guides I support.")
+        model, seen, ran, run_tool = self._forced_search_setup([
+            Reply(live, [], 10, 5, False),
+            Reply("The Harbor tally is one (2026-09-01) [S1].", [], 10, 5, False),
+        ])
+        trace = run_agent(model, "What is the Harbor tally?", self.SEARCH_SPEC, run_tool, "SYSTEM", LIMITS, PRICES)
+        self.assertEqual(ran, [("search_docs", json.dumps({"query": "What is the Harbor tally?"}))])
+        self.assertEqual(trace["forced_search"]["first_answer"], live)
+        self.assertEqual(trace["answer"], "The Harbor tally is one (2026-09-01) [S1].")
+
     def test_the_dont_know_phrases(self):
         for yes in ("I don't know.", "I do not know the answer", "I'm not sure about that", "I couldn't find it", "There is no information on this",
-                    "This is not mentioned in the documentation", "The documentation does not say"):
+                    "This is not mentioned in the documentation", "The documentation does not say",
+                    "I don't have information on the Harbor tally.", "I do not have any details about that"):
             self.assertTrue(is_dont_know(yes), yes)
         for no in ("The limit is 15 per second [S1].", "I can only help with the Guesty API guides.", "Hello!", "That is outside what I cover.", ""):
             self.assertFalse(is_dont_know(no), no)

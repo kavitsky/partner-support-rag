@@ -60,7 +60,7 @@ faithfulness = 0.95
 recall_at_k = 0.80
 mrr_at_10 = 0.75
 
-# Block 4 gate for `make agent-eval` (52 of 56 task runs passed = 0.929, measured before and after the block 4 cost step; the 2 failing tasks are the same both times). Two runs per task is a small
+# Block 4 gate for `make agent-eval` (52 of 56 task runs passed = 0.929, measured before and after the block 4 cost step; the 2 failing tasks are the same both times; the latest run, with the homework 3 forced-search rule, passed 51 of 56 = 0.911, see REPORT.md). Two runs per task is a small
 # sample: one flaky task moves the rate by 1.8 points, so the floor sits 0.06 below the measured value.
 [eval.agent_thresholds]
 pass_rate = 0.85

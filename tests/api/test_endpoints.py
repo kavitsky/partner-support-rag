@@ -104,6 +104,10 @@ async def test_agent_limits_still_apply_through_the_api(aclient, model, cfg):
     r = await aclient.post("/v1/agent", json={"question": "keep searching forever"}, headers=HEADERS)
     body = r.json()
     assert r.status_code == 200 and body["stop"] == "max_steps" and body["steps"] == cfg["agent"]["max_steps"]
+    # The client reads a sentence and the pages found, not the loop's raw tool JSON.
+    assert body["answer"].startswith("The assistant stopped before a final answer: the step limit")
+    assert "Pages it found so far:" in body["answer"] and "https://" in body["answer"]
+    assert '{"results"' not in body["answer"] and "passage" not in body["answer"]
 
 
 async def test_sse_stream_events_in_order(aclient, model):

@@ -273,10 +273,13 @@ async def run_agent_request(
         metrics.ANSWERS.labels("agent", "unavailable").inc()
         raise _provider_down(trace, loop_trace.get("provider_error") or "unavailable")
 
+    # A limit stop: the loop's text is "Stopped: max_steps." plus raw tool JSON (fine on the CLI trace, unreadable for a
+    # client). Over HTTP the client gets a sentence and the pages found so far; the `stop` field keeps the exact reason.
+    answer_text = loop_trace["answer"] if loop_trace["stop"] == "answer" else readable_stop(loop_trace)
     with trace.span("guard_out") as sp:
         context = prepared.screened.text + "\n" + "\n".join(c["result"] for c in loop_trace["tool_calls"])
         urls = _urls_from_tool_results(loop_trace["tool_calls"])
-        verdict = output.check(loop_trace["answer"] or "", context, urls)
+        verdict = output.check(answer_text or "", context, urls)
         sp.update(blocked=verdict.blocked, decision="modified" if verdict.changed else "allow")
     for reason in verdict.blocked:
         metrics.GUARD_BLOCKS.labels("output", reason).inc()
@@ -305,6 +308,37 @@ async def run_agent_request(
         "ttft_ms": round(ttft, 1) if ttft is not None else None,
         "stages_ms": trace.stage_ms(),
     }
+
+
+STOP_REASONS = {
+    "max_steps": "the step limit for one question was reached",
+    "max_tokens": "the token limit for one question was reached",
+    "max_usd": "the cost limit for one question was reached",
+    "max_seconds": "the time limit for one question was reached",
+    "max_repeats": "the same tool call was repeated too many times",
+    "model_error": "the model provider refused the request",
+}
+
+
+def readable_stop(loop_trace: dict) -> str:
+    """What a client reads when the agent stopped before a final answer: why, and which pages it had found."""
+    reason = STOP_REASONS.get(loop_trace["stop"], f"it stopped early ({loop_trace['stop']})")
+    pages: dict[str, str] = {}  # url -> title, first seen first, no duplicates across searches
+    for c in loop_trace["tool_calls"]:
+        if c["name"] != "search_docs" or c["status"] != "ok":
+            continue
+        try:
+            for r in json.loads(c["result"]).get("results", []):
+                pages.setdefault(r["url"], r.get("title") or r["url"])
+        except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
+            continue
+    lines = [f"The assistant stopped before a final answer: {reason}."]
+    if pages:
+        lines.append("Pages it found so far:")
+        lines += [f"- {title}: {url}" for url, title in pages.items()]
+    else:
+        lines.append("It had not found any relevant pages yet. Try a narrower question.")
+    return "\n".join(lines)
 
 
 def _urls_from_tool_results(calls: list[dict]) -> list[str]:
