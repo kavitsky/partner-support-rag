@@ -18,6 +18,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import FastAPI
 
+from api import demo
 from api.errors import ApiError, api_error_handler
 from api.resources import Resources, build_resources
 from api.routes import agent, answer, jobs, ops
@@ -63,7 +64,7 @@ def create_app(settings: Settings | None = None, resources: Resources | None = N
 
     app = FastAPI(title="partner-support-rag API", version="4.0", lifespan=lifespan)
     app.add_exception_handler(ApiError, api_error_handler)
-    for module in (answer, agent, jobs, ops):
+    for module in (answer, agent, jobs, ops, demo):
         app.include_router(module.router)
     return app
 

@@ -55,6 +55,11 @@ curl -N localhost:8000/v1/agent/stream -H "X-API-Key: $KEY" -H 'content-type: ap
 
 Errors have one shape, `{"error": {"code", "message", "trace_id"}}`, with `Retry-After` on 429 and 503. The `trace_id` is the same id as in the trace file.
 
+**Demo page:** <http://localhost:8000/demo> is a one-file browser UI (`api/static/demo.html`, served by `api/demo.py`) for live demos: paste the key, pick Answer or Agent, try the four presets (normal, injection, PII, agent save).
+It streams the agent over SSE with `fetch` (EventSource cannot send `X-API-Key`), shows the pipeline stages, the facts (cache, model, tokens, cost, latency, `trace_id`), approval buttons for `pending_actions`, plain-word errors with a `Retry-After` countdown, and four live numbers from `/metrics`.
+Loading the page needs no key; the key stays in the tab's memory (no browser storage). The page has no build step and no CDN, so it works offline, and a `Content-Security-Policy` header lets it call only its own origin.
+Every value from the API or the model is written with `textContent`, never as HTML: model output is untrusted (`tests/api/test_demo.py` checks the page has no `innerHTML` and no external URL).
+
 ### Architecture
 
 ```mermaid
