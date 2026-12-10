@@ -13,14 +13,23 @@ from __future__ import annotations
 
 import logging
 
-from guardrails.pii import mask_text
+from guardrails.pii import is_generated_id, mask_text
 
 _original_factory = logging.getLogRecordFactory()
 _installed = False
+# obs/trace.py TraceSink logs each trace line after mask_obj has masked it field by field. Masking the JSON again as
+# free text would rewrite digit runs inside trace ids and timestamps as fake phones or tax numbers.
+_PREMASKED_LOGGERS = frozenset({"trace"})
+
+
+def _mask_arg(value: str) -> str:
+    return value if is_generated_id(value) else mask_text(value)
 
 
 def _masking_factory(*args, **kwargs) -> logging.LogRecord:
     record = _original_factory(*args, **kwargs)
+    if record.name in _PREMASKED_LOGGERS:
+        return record
     try:
         # Mask the format string AND every string argument, but keep `args` a tuple/dict: other formatters (uvicorn's
         # access log) unpack record.args and break if it is replaced. A value split across two args is not caught;
@@ -28,9 +37,9 @@ def _masking_factory(*args, **kwargs) -> logging.LogRecord:
         if isinstance(record.msg, str):
             record.msg = mask_text(record.msg)
         if isinstance(record.args, tuple):
-            record.args = tuple(mask_text(a) if isinstance(a, str) else a for a in record.args)
+            record.args = tuple(_mask_arg(a) if isinstance(a, str) else a for a in record.args)
         elif isinstance(record.args, dict):
-            record.args = {k: mask_text(v) if isinstance(v, str) else v for k, v in record.args.items()}
+            record.args = {k: _mask_arg(v) if isinstance(v, str) else v for k, v in record.args.items()}
         if record.exc_info and record.exc_info[1] is not None:
             record.exc_text = mask_text(logging.Formatter().formatException(record.exc_info))
             record.exc_info = None  # the handler would format the raw traceback again

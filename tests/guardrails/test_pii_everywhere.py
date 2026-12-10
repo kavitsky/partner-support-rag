@@ -48,6 +48,38 @@ async def test_a_log_call_that_forgets_to_mask_is_still_masked(caplog):
     assert clean(caplog.text) and "<PHONE_1>" in caplog.text
 
 
+# A uuid4-style hex id whose digit run "0501234567" looks like a UA phone number. About 1 in 110 real trace ids
+# contains such a run (a phone, a valid tax number or a Luhn-valid card).
+UNLUCKY_ID = "abcd0501234567ef0123456789abcdef"
+
+
+def test_generated_ids_survive_trace_masking_but_pii_in_an_id_field_does_not():
+    from guardrails.pii import mask_obj
+
+    record = {"trace_id": UNLUCKY_ID, "spans": [{"span_id": UNLUCKY_ID[:16], "note": f"call {PHONE_RAW}"}],
+              "job_id": "4111111111111111", "question": f"ref {UNLUCKY_ID} phone {PHONE_RAW}"}
+    out = mask_obj(record)
+    assert out["trace_id"] == UNLUCKY_ID and out["spans"][0]["span_id"] == UNLUCKY_ID[:16]
+    assert out["spans"][0]["note"] == "call <PHONE_1>"
+    assert out["job_id"] == "<CARD_1>"         # an id field holding digits only is not a generated id: still masked
+    assert PHONE_RAW not in out["question"]    # free text is masked as before, ids inside it included
+
+
+def test_the_trace_file_and_log_keep_the_same_trace_id_the_client_sees(tmp_path, caplog):
+    from obs.trace import Trace, TraceSink
+
+    install_masking()
+    caplog.set_level(logging.INFO)
+    trace = Trace("answer", "tester", trace_id=UNLUCKY_ID)
+    trace.attrs["question"] = f"phone {PHONE_RAW}"
+    TraceSink(tmp_path / "t.jsonl").write(trace)
+    line = json.loads((tmp_path / "t.jsonl").read_text())
+    assert line["trace_id"] == UNLUCKY_ID and clean(line["question"])
+    assert UNLUCKY_ID in caplog.text and clean(caplog.text.replace(UNLUCKY_ID, ""))  # the id itself holds "1234567"
+    logging.getLogger("api").error("unhandled %s (trace %s)", "KeyError", UNLUCKY_ID)
+    assert caplog.text.count(UNLUCKY_ID) == 2
+
+
 async def test_agent_endpoint_masks_too(aclient, model, resources):
     r = await aclient.post("/v1/agent", json={"question": QUESTION}, headers=HEADERS)
     assert r.status_code == 200

@@ -129,12 +129,24 @@ def mask_text(text: str) -> str:
     return mask(text).text
 
 
-def mask_obj(obj):
+# Ids the code generates itself (uuid4().hex, sha256 hex). About 1 in 110 random trace ids holds a digit run that looks
+# like a phone, a valid tax number or a card; masked, the id no longer matches the one the client got. An id is left
+# alone only if its key is one of these AND the value is bare lowercase hex with at least one letter, so digits-only
+# PII written into an id field by mistake is still masked.
+ID_KEYS = frozenset({"trace_id", "span_id", "parent_id", "approval_id", "job_id", "idempotency_key"})
+_GENERATED_ID = re.compile(r"(?=[0-9a-f]*[a-f])[0-9a-f]{16,64}")
+
+
+def is_generated_id(value: str) -> bool:
+    return bool(_GENERATED_ID.fullmatch(value))
+
+
+def mask_obj(obj, _key: str | None = None):
     """Mask every string inside nested dicts and lists. Used on whole trace records before they are written."""
     if isinstance(obj, str):
-        return mask_text(obj)
+        return obj if _key in ID_KEYS and is_generated_id(obj) else mask_text(obj)
     if isinstance(obj, dict):
-        return {k: mask_obj(v) for k, v in obj.items()}
+        return {k: mask_obj(v, k) for k, v in obj.items()}
     if isinstance(obj, list):
         return [mask_obj(v) for v in obj]
     return obj
